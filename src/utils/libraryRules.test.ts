@@ -3,14 +3,22 @@ import assert from 'node:assert/strict';
 import {
   calculateLateDays,
   calculateLateFee,
+  canAccessWorkspaceTab,
+  canDeleteBook,
   computeLibraryMetrics,
   deriveBookStatus,
   deriveLoanDisplayStatus,
+  extractPopularThemes,
   generateDueNotifications,
   getDaysUntilDue,
+  isValidCoverUrl,
+  searchOpacBooks,
+  slugifyBook,
   transactionsToCsv,
   validateBookForm,
 } from './libraryRules';
+import { buildSeoState } from './seo';
+import { createSeedBooks } from '../data/seedLibrary';
 import type { Book, Loan, Reservation, TransactionLog } from '../types/library';
 
 test('getDaysUntilDue and calculateLateDays compute UTC calendar day differences', () => {
@@ -51,15 +59,102 @@ test('deriveBookStatus syncs availability while preserving archived status', () 
   assert.equal(deriveBookStatus(3, 'archived'), 'archived');
 });
 
+test('canAccessWorkspaceTab enforces role-based access for guest, member, staff, and admin', () => {
+  assert.equal(canAccessWorkspaceTab(false, null, 'catalog'), true);
+  assert.equal(canAccessWorkspaceTab(false, null, 'member'), false);
+  assert.equal(canAccessWorkspaceTab(false, null, 'staff'), false);
+  assert.equal(canAccessWorkspaceTab(false, null, 'admin'), false);
+
+  assert.equal(canAccessWorkspaceTab(true, 'member', 'member'), true);
+  assert.equal(canAccessWorkspaceTab(true, 'member', 'staff'), false);
+  assert.equal(canAccessWorkspaceTab(true, 'member', 'admin'), false);
+
+  assert.equal(canAccessWorkspaceTab(true, 'staff', 'staff'), true);
+  assert.equal(canAccessWorkspaceTab(true, 'staff', 'admin'), false);
+
+  assert.equal(canAccessWorkspaceTab(true, 'admin', 'admin'), true);
+  assert.equal(canAccessWorkspaceTab(true, 'admin', 'staff'), true);
+});
+
+test('searchOpacBooks searches by author, title, thematic keywords, and call number', () => {
+  const books = createSeedBooks();
+
+  const byAuthor = searchOpacBooks(books, {
+    query: 'Seneca',
+    scope: 'author',
+    category: 'Semua',
+    availability: 'all',
+    sortBy: 'relevance',
+  });
+  assert.equal(byAuthor.length, 1);
+  assert.equal(byAuthor[0].id, 'book_seneca_letters');
+
+  const byTheme = searchOpacBooks(books, {
+    query: 'dikotomi kendali',
+    scope: 'keywords',
+    category: 'Semua',
+    availability: 'all',
+    sortBy: 'relevance',
+  });
+  assert.ok(byTheme.length >= 2);
+  assert.ok(byTheme.some((b) => b.id === 'book_epictetus_discourses'));
+  assert.ok(byTheme.some((b) => b.id === 'book_filosofi_teras'));
+
+  const byCallNumber = searchOpacBooks(books, {
+    query: '188 MAR',
+    scope: 'identifier',
+    category: 'Semua',
+    availability: 'all',
+    sortBy: 'relevance',
+  });
+  assert.equal(byCallNumber.length, 1);
+  assert.equal(byCallNumber[0].id, 'book_meditations');
+
+  const popularThemes = extractPopularThemes(books, 5);
+  assert.ok(popularThemes.length > 0);
+  assert.equal(slugifyBook('Meditations (Edisi)', 'Marcus Aurelius'), 'meditations-edisi-marcus-aurelius');
+});
+
+test('buildSeoState generates Schema.org JSON-LD for book detail and OPAC search results', () => {
+  const books = createSeedBooks();
+  const bookSeo = buildSeoState({
+    query: '',
+    category: 'Semua',
+    selectedBook: books[0],
+    matchedBooks: books,
+    originUrl: 'https://stoik.id',
+    pathname: '/',
+    search: '?buku=meditations-marcus-aurelius',
+  });
+  assert.match(bookSeo.title, /Meditations/);
+  assert.equal(bookSeo.jsonLd['@type'], 'Book');
+
+  const searchSeo = buildSeoState({
+    query: 'ketenangan batin',
+    category: 'Semua',
+    selectedBook: null,
+    matchedBooks: books.slice(0, 2),
+    originUrl: 'https://stoik.id',
+    pathname: '/',
+    search: '?q=ketenangan+batin',
+  });
+  assert.match(searchSeo.title, /ketenangan batin/);
+  assert.equal(searchSeo.jsonLd['@type'], 'SearchResultsPage');
+});
+
 test('validateBookForm rejects missing required fields and invalid stock bounds', () => {
   const invalid = validateBookForm({
     title: '',
     author: 'Seneca',
     isbn: '123',
+    callNumber: '',
     category: 'Filsafat Stoik',
+    keywordsText: '',
     publisher: 'Stoik Press',
     publishYear: 900,
     pages: 0,
+    language: '',
+    edition: '',
     shelfCode: '',
     synopsis: 'Ringkasan',
     coverUrl: '/cover.jpg',
@@ -69,6 +164,8 @@ test('validateBookForm rejects missing required fields and invalid stock bounds'
 
   assert.ok(invalid.title);
   assert.ok(invalid.isbn);
+  assert.ok(invalid.callNumber);
+  assert.ok(invalid.keywordsText);
   assert.ok(invalid.publishYear);
   assert.ok(invalid.pages);
   assert.ok(invalid.shelfCode);
@@ -78,10 +175,14 @@ test('validateBookForm rejects missing required fields and invalid stock bounds'
     title: 'Meditations',
     author: 'Marcus Aurelius',
     isbn: '978-0-14-044933-4',
+    callNumber: '188 MAR m',
     category: 'Filsafat Stoik',
+    keywordsText: 'ketenangan batin, pengendalian diri',
     publisher: 'Penguin Classics',
     publishYear: 2006,
     pages: 256,
+    language: 'Indonesia',
+    edition: 'Edisi Anotasi',
     shelfCode: 'A-01',
     synopsis: 'Catatan refleksi harian Kaisar Marcus Aurelius.',
     coverUrl: '/cover.jpg',
@@ -133,13 +234,18 @@ test('computeLibraryMetrics and transactionsToCsv summarize library operations a
   const books: Book[] = [
     {
       id: 'b1',
+      slug: 'meditations-marcus-aurelius',
       title: 'Meditations',
       author: 'Marcus Aurelius',
       isbn: '978-0-14-044933-4',
+      callNumber: '188 MAR m',
       category: 'Filsafat Stoik',
+      keywords: ['ketenangan batin'],
       publisher: 'Penguin',
       publishYear: 2006,
       pages: 256,
+      language: 'Indonesia',
+      edition: 'Cetakan 1',
       shelfCode: 'A-01',
       synopsis: 'Refleksi Stoik.',
       coverUrl: '/cover.jpg',
@@ -229,3 +335,41 @@ test('computeLibraryMetrics and transactionsToCsv summarize library operations a
   assert.match(csv, /"Meditations, Edisi Baru"/);
   assert.match(csv, /4000/);
 });
+
+test('isValidCoverUrl and canDeleteBook enforce cover format and active-loan deletion guard', () => {
+  assert.equal(isValidCoverUrl('https://example.com/cover.jpg'), true);
+  assert.equal(isValidCoverUrl('/src/assets/images/cover_meditations_1795684430228.jpg'), true);
+  assert.equal(isValidCoverUrl('data:image/webp;base64,UklGRh4AAABXRUJQ'), true);
+  assert.equal(isValidCoverUrl('javascript:alert(1)'), false);
+  assert.equal(isValidCoverUrl(''), false);
+
+  const loans: Loan[] = [
+    {
+      id: 'l_active',
+      loanCode: 'LN-10',
+      bookId: 'book_in_use',
+      bookTitle: 'Meditations',
+      bookAuthor: 'Marcus Aurelius',
+      bookIsbn: '978-0-14-044933-4',
+      memberId: 'm1',
+      memberName: 'Nadia',
+      memberCode: 'MBR-01',
+      borrowedAt: '2026-11-20T08:00:00.000Z',
+      dueAt: '2026-11-27T08:00:00.000Z',
+      returnedAt: '',
+      returnRequestedAt: '',
+      conditionOnReturn: 'none',
+      status: 'active',
+      lateDays: 0,
+      fineAmount: 0,
+      finePaid: false,
+      validatedBy: '',
+      createdAt: '2026-11-20T08:00:00.000Z',
+      updatedAt: '2026-11-20T08:00:00.000Z',
+    },
+  ];
+
+  assert.equal(canDeleteBook('book_in_use', loans).ok, false);
+  assert.equal(canDeleteBook('book_free', loans).ok, true);
+});
+

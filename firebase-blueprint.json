@@ -20,20 +20,25 @@
     },
     "Book": {
       "title": "Book",
-      "description": "Catalog book record synchronized with real-time inventory counts.",
+      "description": "Catalog book record synchronized with real-time inventory counts and OPAC/SEO metadata.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 200 },
         "title": { "type": "string", "minLength": 1, "maxLength": 200 },
         "author": { "type": "string", "minLength": 1, "maxLength": 150 },
         "isbn": { "type": "string", "minLength": 5, "maxLength": 32 },
+        "callNumber": { "type": "string", "minLength": 2, "maxLength": 32 },
         "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "keywords": { "type": "array", "description": "Thematic OPAC/SEO keywords." },
         "publisher": { "type": "string", "minLength": 1, "maxLength": 120 },
         "publishYear": { "type": "integer" },
         "pages": { "type": "integer" },
+        "language": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "edition": { "type": "string", "minLength": 1, "maxLength": 64 },
         "shelfCode": { "type": "string", "minLength": 1, "maxLength": 32 },
         "synopsis": { "type": "string", "minLength": 1, "maxLength": 2000 },
-        "coverUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "coverUrl": { "type": "string", "minLength": 1, "maxLength": 120000 },
         "totalCopies": { "type": "integer" },
         "availableCopies": { "type": "integer" },
         "reservedCopies": { "type": "integer" },
@@ -41,7 +46,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "title", "author", "isbn", "category", "publisher", "publishYear", "pages", "shelfCode", "synopsis", "coverUrl", "totalCopies", "availableCopies", "reservedCopies", "status", "createdAt", "updatedAt"]
+      "required": ["id", "slug", "title", "author", "isbn", "callNumber", "category", "keywords", "publisher", "publishYear", "pages", "language", "edition", "shelfCode", "synopsis", "coverUrl", "totalCopies", "availableCopies", "reservedCopies", "status", "createdAt", "updatedAt"]
     },
     "Loan": {
       "title": "Loan",

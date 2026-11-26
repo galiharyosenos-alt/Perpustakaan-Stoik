@@ -19,6 +19,9 @@ export type NotificationType =
 export type ThemeMode = 'light' | 'dark';
 export type WorkspaceTab = 'catalog' | 'member' | 'staff' | 'admin';
 
+export type OpacSearchScope = 'all' | 'title' | 'author' | 'keywords' | 'identifier';
+export type OpacSortBy = 'relevance' | 'title_asc' | 'year_desc' | 'available_desc';
+
 export interface UserProfile {
   uid: string;
   displayName: string;
@@ -32,15 +35,30 @@ export interface UserProfile {
   updatedAt: string;
 }
 
+export interface LibraryAccountCredential {
+  uid: string;
+  email: string;
+  password: string;
+  role: UserRole;
+  displayName: string;
+  memberCode: string;
+  accessSummary: string;
+}
+
 export interface Book {
   id: string;
+  slug: string;
   title: string;
   author: string;
   isbn: string;
+  callNumber: string;
   category: string;
+  keywords: string[];
   publisher: string;
   publishYear: number;
   pages: number;
+  language: string;
+  edition: string;
   shelfCode: string;
   synopsis: string;
   coverUrl: string;
@@ -56,10 +74,14 @@ export interface BookFormInput {
   title: string;
   author: string;
   isbn: string;
+  callNumber: string;
   category: string;
+  keywordsText: string;
   publisher: string;
   publishYear: number;
   pages: number;
+  language: string;
+  edition: string;
   shelfCode: string;
   synopsis: string;
   coverUrl: string;

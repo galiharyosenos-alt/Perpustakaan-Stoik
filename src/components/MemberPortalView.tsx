@@ -26,9 +26,11 @@ export function MemberPortalView() {
   const [historyFilter, setHistoryFilter] = useState<'all' | 'active' | 'returned'>('all');
   const nowIso = new Date().toISOString();
 
+  const activeUid = currentUser?.uid ?? '';
+
   const myLoans = useMemo(
-    () => loans.filter((l) => l.memberId === currentUser.uid),
-    [loans, currentUser.uid]
+    () => (activeUid ? loans.filter((l) => l.memberId === activeUid) : []),
+    [loans, activeUid]
   );
 
   const activeLoans = useMemo(
@@ -43,9 +45,16 @@ export function MemberPortalView() {
   }, [myLoans, historyFilter]);
 
   const myReservations = useMemo(
-    () => reservations.filter((r) => r.memberId === currentUser.uid && r.status !== 'cancelled'),
-    [reservations, currentUser.uid]
+    () =>
+      activeUid
+        ? reservations.filter((r) => r.memberId === activeUid && r.status !== 'cancelled')
+        : [],
+    [reservations, activeUid]
   );
+
+  if (!currentUser) {
+    return null;
+  }
 
   return (
     <div className="space-y-8">

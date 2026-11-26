@@ -7,6 +7,9 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({
+  prompt: 'select_account',
+});
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'galiharyosenos@gmail.com';
 
@@ -36,12 +39,12 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(
+export function buildFirestoreErrorInfo(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
+): FirestoreErrorInfo {
+  return {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: auth.currentUser?.uid,
@@ -58,8 +61,65 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+export function mapFirebaseAuthError(error: unknown): {
+  message: string;
+  canOpenNewTab: boolean;
+} {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: string }).code)
+      : '';
+  const rawMessage = error instanceof Error ? error.message : String(error);
+
+  if (code === 'auth/popup-blocked') {
+    return {
+      message:
+        'Popup login Google diblokir oleh browser atau iframe. Izinkan popup atau buka aplikasi di tab baru, atau gunakan Akun Khusus Perpustakaan di bawah.',
+      canOpenNewTab: true,
+    };
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return {
+      message:
+        'Jendela login Google ditutup sebelum selesai. Silakan coba lagi atau masuk menggunakan Akun Khusus Perpustakaan.',
+      canOpenNewTab: false,
+    };
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return {
+      message: `Domain pratinjau (${typeof window !== 'undefined' ? window.location.hostname : ''}) belum terdaftar di Firebase Authorized Domains. Gunakan Akun Khusus Perpustakaan untuk akses penuh, atau tambahkan domain ini di Firebase Console > Authentication > Settings.`,
+      canOpenNewTab: true,
+    };
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return {
+      message:
+        'Login popup Google tidak didukung di lingkungan tertanam (iframe) ini. Buka aplikasi di tab baru atau masuk menggunakan Akun Khusus Perpustakaan.',
+      canOpenNewTab: true,
+    };
+  }
+  if (code === 'auth/network-request-failed') {
+    return {
+      message: 'Koneksi jaringan ke layanan Google Authentication gagal. Periksa koneksi internet Anda.',
+      canOpenNewTab: false,
+    };
+  }
+  return {
+    message: `Login Google gagal (${code || rawMessage}). Silakan gunakan Akun Khusus Perpustakaan atau coba buka di tab baru.`,
+    canOpenNewTab: true,
+  };
 }
 
 export async function testConnection(): Promise<boolean> {

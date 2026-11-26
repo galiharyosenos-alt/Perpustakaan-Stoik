@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   onSnapshot,
@@ -17,9 +18,11 @@ import {
 import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
+  buildFirestoreErrorInfo,
   db,
   googleProvider,
   handleFirestoreError,
+  mapFirebaseAuthError,
   OperationType,
 } from '../firebase';
 import {
@@ -29,6 +32,7 @@ import {
   createSeedReservations,
   createSeedTransactions,
   createSeedUsers,
+  DEDICATED_ACCOUNTS,
 } from '../data/seedLibrary';
 import type {
   Book,
@@ -47,13 +51,19 @@ import type {
 import {
   BOOK_CONDITION_LABELS,
   calculateLateFee,
+  canAccessWorkspaceTab,
+  canDeleteBook,
   DEFAULT_LOAN_DAYS,
   deriveBookStatus,
   formatRupiah,
   generateDueNotifications,
+  parseKeywordsInput,
+  slugifyBook,
 } from '../utils/libraryRules';
 
-const LOCAL_STORAGE_KEY = 'perpustakaan_stoik_local_v1';
+const LOCAL_STORAGE_KEY = 'perpustakaan_stoik_local_v2';
+const ACTIVE_ACCOUNT_KEY = 'perpustakaan_stoik_active_account_v2';
+const LOCAL_PASSWORDS_KEY = 'perpustakaan_stoik_passwords_v2';
 const THEME_STORAGE_KEY = 'perpustakaan_stoik_theme';
 const READ_AUTO_NOTIFS_KEY = 'perpustakaan_stoik_read_auto_notifs';
 
@@ -108,6 +118,30 @@ function loadLocalSnapshot(): LocalSnapshotState {
   };
 }
 
+function loadLocalPasswords(): Record<string, string> {
+  const defaults: Record<string, string> = {};
+  for (const acc of DEDICATED_ACCOUNTS) {
+    defaults[acc.email.toLowerCase()] = acc.password;
+  }
+  try {
+    const raw = localStorage.getItem(LOCAL_PASSWORDS_KEY);
+    if (raw) {
+      return { ...defaults, ...(JSON.parse(raw) as Record<string, string>) };
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return defaults;
+}
+
+function loadActiveAccountUid(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_ACCOUNT_KEY);
+  } catch {
+    return null;
+  }
+}
+
 function loadReadAutoNotifs(): string[] {
   try {
     const raw = localStorage.getItem(READ_AUTO_NOTIFS_KEY);
@@ -122,19 +156,34 @@ export interface ActionFeedback {
   message: string;
 }
 
+export interface AuthDiagnostic {
+  message: string;
+  canOpenNewTab: boolean;
+}
+
 interface LibraryContextValue {
   theme: ThemeMode;
   toggleTheme: () => void;
   activeTab: WorkspaceTab;
   setActiveTab: (tab: WorkspaceTab) => void;
+  authModalOpen: boolean;
+  openAuthModal: () => void;
+  closeAuthModal: () => void;
+  authDiagnostic: AuthDiagnostic | null;
+  clearAuthDiagnostic: () => void;
   authUser: User | null;
   authReady: boolean;
   isCloudMode: boolean;
+  isAuthenticated: boolean;
   isLoadingData: boolean;
-  currentUser: UserProfile;
-  previewRole: UserRole;
-  setPreviewRole: (role: UserRole) => void;
-  signInWithGoogle: () => Promise<void>;
+  currentUser: UserProfile | null;
+  signInWithGoogle: () => Promise<boolean>;
+  signInWithCredentials: (email: string, password: string) => { ok: boolean; error?: string };
+  registerMemberAccount: (
+    displayName: string,
+    email: string,
+    password: string
+  ) => { ok: boolean; error?: string };
   signOutUser: () => Promise<void>;
   books: Book[];
   users: UserProfile[];
@@ -154,6 +203,8 @@ interface LibraryContextValue {
   addBook: (input: BookFormInput) => Promise<boolean>;
   updateBook: (bookId: string, input: BookFormInput) => Promise<boolean>;
   archiveBook: (bookId: string) => Promise<boolean>;
+  restoreBook: (bookId: string) => Promise<boolean>;
+  deleteBook: (bookId: string) => Promise<boolean>;
   updateMemberAccount: (uid: string, role: UserRole, status: MemberStatus) => Promise<boolean>;
   markNotificationRead: (notificationId: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
@@ -177,24 +228,19 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   });
 
   const [activeTab, setActiveTabState] = useState<WorkspaceTab>('catalog');
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authDiagnostic, setAuthDiagnostic] = useState<AuthDiagnostic | null>(null);
+
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [cloudProfile, setCloudProfile] = useState<UserProfile | null>(null);
-  const [previewRole, setPreviewRole] = useState<UserRole>('member');
-
-  const setActiveTab = useCallback(
-    (tab: WorkspaceTab) => {
-      setActiveTabState(tab);
-      if (!authUser) {
-        if (tab === 'staff') setPreviewRole('staff');
-        else if (tab === 'admin') setPreviewRole('admin');
-        else if (tab === 'member') setPreviewRole('member');
-      }
-    },
-    [authUser]
-  );
 
   const [localState, setLocalState] = useState<LocalSnapshotState>(() => loadLocalSnapshot());
+  const [localPasswords, setLocalPasswords] = useState<Record<string, string>>(() =>
+    loadLocalPasswords()
+  );
+  const [activeLocalUid, setActiveLocalUid] = useState<string | null>(() => loadActiveAccountUid());
+
   const [cloudBooks, setCloudBooks] = useState<Book[]>([]);
   const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
   const [cloudLoans, setCloudLoans] = useState<Loan[]>([]);
@@ -207,6 +253,40 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
   const isCloudMode = Boolean(authUser && cloudProfile);
+
+  const currentUser = useMemo<UserProfile | null>(() => {
+    if (isCloudMode && cloudProfile) {
+      return cloudProfile;
+    }
+    if (!activeLocalUid) {
+      return null;
+    }
+    return localState.users.find((u) => u.uid === activeLocalUid) || null;
+  }, [activeLocalUid, cloudProfile, isCloudMode, localState.users]);
+
+  const isAuthenticated = Boolean(currentUser);
+
+  const setActiveTab = useCallback(
+    (tab: WorkspaceTab) => {
+      if (!canAccessWorkspaceTab(isAuthenticated, currentUser?.role ?? null, tab)) {
+        setAuthModalOpen(true);
+        setFeedback({
+          type: 'info',
+          message: 'Silakan masuk dengan akun yang sesuai untuk mengakses halaman ini.',
+        });
+        return;
+      }
+      setActiveTabState(tab);
+    },
+    [currentUser?.role, isAuthenticated]
+  );
+
+  // Enforce role access if activeTab becomes restricted after sign-out or account switch
+  useEffect(() => {
+    if (!canAccessWorkspaceTab(isAuthenticated, currentUser?.role ?? null, activeTab)) {
+      setActiveTabState('catalog');
+    }
+  }, [activeTab, currentUser?.role, isAuthenticated]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -232,6 +312,26 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     try {
+      localStorage.setItem(LOCAL_PASSWORDS_KEY, JSON.stringify(localPasswords));
+    } catch {
+      // Ignore storage error
+    }
+  }, [localPasswords]);
+
+  useEffect(() => {
+    try {
+      if (activeLocalUid) {
+        localStorage.setItem(ACTIVE_ACCOUNT_KEY, activeLocalUid);
+      } else {
+        localStorage.removeItem(ACTIVE_ACCOUNT_KEY);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }, [activeLocalUid]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem(READ_AUTO_NOTIFS_KEY, JSON.stringify(readAutoNotifs));
     } catch {
       // Ignore storage error
@@ -248,6 +348,19 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const clearFeedback = useCallback(() => {
     setFeedback(null);
+  }, []);
+
+  const openAuthModal = useCallback(() => {
+    setAuthDiagnostic(null);
+    setAuthModalOpen(true);
+  }, []);
+
+  const closeAuthModal = useCallback(() => {
+    setAuthModalOpen(false);
+  }, []);
+
+  const clearAuthDiagnostic = useCallback(() => {
+    setAuthDiagnostic(null);
   }, []);
 
   // Firebase Auth listener
@@ -302,8 +415,16 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
             updatedAt: timestampToIso(d.updatedAt),
           });
         }
+        setAuthModalOpen(false);
+        setAuthDiagnostic(null);
       } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+        const info = buildFirestoreErrorInfo(err, OperationType.GET, `users/${user.uid}`);
+        console.error('Firestore profile sync error:', JSON.stringify(info));
+        setAuthDiagnostic({
+          message:
+            'Akun Google terhubung, tetapi sinkronisasi profil Firestore ditolak atau gagal. Pastikan aturan Firestore telah dideploy dan email Anda terverifikasi.',
+          canOpenNewTab: false,
+        });
       } finally {
         setAuthReady(true);
       }
@@ -319,13 +440,13 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     }
 
     setIsLoadingData(true);
-    const isAdminOrBoot =
-      cloudProfile.role === 'admin' ||
-      (authUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() && authUser.emailVerified);
+    const isBootAdmin =
+      authUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
+      authUser.emailVerified;
 
     const unsubs: Array<() => void> = [];
 
-    const booksQ = isAdminOrBoot
+    const booksQ = isBootAdmin
       ? query(collection(db, 'books'), orderBy('title', 'asc'))
       : query(collection(db, 'books'), where('status', '!=', 'archived'));
 
@@ -335,22 +456,33 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         (snap) => {
           const list: Book[] = snap.docs.map((docSnap) => {
             const d = docSnap.data();
+            const title = String(d.title || 'Tanpa Judul');
+            const author = String(d.author || 'Anonim');
+            const category = String(d.category || 'Filsafat Stoik');
             return {
               id: d.id,
-              title: d.title,
-              author: d.author,
-              isbn: d.isbn,
-              category: d.category,
-              publisher: d.publisher,
-              publishYear: d.publishYear,
-              pages: d.pages,
-              shelfCode: d.shelfCode,
-              synopsis: d.synopsis,
-              coverUrl: d.coverUrl,
-              totalCopies: d.totalCopies,
-              availableCopies: d.availableCopies,
-              reservedCopies: d.reservedCopies ?? 0,
-              status: d.status,
+              slug: d.slug || slugifyBook(title, author),
+              title,
+              author,
+              isbn: String(d.isbn || '-'),
+              callNumber: String(d.callNumber || '188 STO'),
+              category,
+              keywords:
+                Array.isArray(d.keywords) && d.keywords.length > 0
+                  ? d.keywords.map(String)
+                  : [category.toLowerCase()],
+              publisher: String(d.publisher || 'Pustaka Stoik'),
+              publishYear: Number(d.publishYear || 2024),
+              pages: Number(d.pages || 200),
+              language: String(d.language || 'Indonesia'),
+              edition: String(d.edition || 'Cetakan 1'),
+              shelfCode: String(d.shelfCode || 'A-01'),
+              synopsis: String(d.synopsis || ''),
+              coverUrl: String(d.coverUrl || ''),
+              totalCopies: Number(d.totalCopies ?? 0),
+              availableCopies: Number(d.availableCopies ?? 0),
+              reservedCopies: Number(d.reservedCopies ?? 0),
+              status: d.status || 'available',
               createdAt: timestampToIso(d.createdAt),
               updatedAt: timestampToIso(d.updatedAt),
             };
@@ -358,11 +490,16 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           setCloudBooks(list);
           setIsLoadingData(false);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'books')
+        (err) => {
+          setIsLoadingData(false);
+          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'books');
+          console.error('Firestore books listener error:', JSON.stringify(info));
+          showFeedback('error', 'Gagal memuat katalog Cloud Firestore.');
+        }
       )
     );
 
-    const loansQ = isAdminOrBoot
+    const loansQ = isBootAdmin
       ? query(collection(db, 'loans'), orderBy('createdAt', 'desc'))
       : query(collection(db, 'loans'), where('memberId', '==', authUser.uid));
 
@@ -398,11 +535,14 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           });
           setCloudLoans(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'loans')
+        (err) => {
+          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'loans');
+          console.error('Firestore loans listener error:', JSON.stringify(info));
+        }
       )
     );
 
-    const reservationsQ = isAdminOrBoot
+    const reservationsQ = isBootAdmin
       ? query(collection(db, 'reservations'), orderBy('createdAt', 'desc'))
       : query(collection(db, 'reservations'), where('memberId', '==', authUser.uid));
 
@@ -431,11 +571,14 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           });
           setCloudReservations(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'reservations')
+        (err) => {
+          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'reservations');
+          console.error('Firestore reservations listener error:', JSON.stringify(info));
+        }
       )
     );
 
-    const txQ = isAdminOrBoot
+    const txQ = isBootAdmin
       ? query(collection(db, 'transactions'), orderBy('createdAt', 'desc'))
       : query(collection(db, 'transactions'), where('memberId', '==', authUser.uid));
 
@@ -461,11 +604,14 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           });
           setCloudTransactions(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'transactions')
+        (err) => {
+          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'transactions');
+          console.error('Firestore transactions listener error:', JSON.stringify(info));
+        }
       )
     );
 
-    const notifQ = isAdminOrBoot
+    const notifQ = isBootAdmin
       ? query(collection(db, 'notifications'), orderBy('createdAt', 'desc'))
       : query(collection(db, 'notifications'), where('memberId', '==', authUser.uid));
 
@@ -489,11 +635,14 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           });
           setCloudNotifications(list);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'notifications')
+        (err) => {
+          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'notifications');
+          console.error('Firestore notifications listener error:', JSON.stringify(info));
+        }
       )
     );
 
-    if (isAdminOrBoot) {
+    if (isBootAdmin) {
       unsubs.push(
         onSnapshot(
           collection(db, 'users'),
@@ -515,7 +664,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
             });
             setCloudUsers(list);
           },
-          (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+          (err) => {
+            const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'users');
+            console.error('Firestore users listener error:', JSON.stringify(info));
+          }
         )
       );
     }
@@ -523,51 +675,149 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [authReady, authUser, cloudProfile]);
+  }, [authReady, authUser, cloudProfile, showFeedback]);
 
-  const signInWithGoogle = useCallback(async () => {
+  const signInWithGoogle = useCallback(async (): Promise<boolean> => {
+    setAuthDiagnostic(null);
     try {
       await signInWithPopup(auth, googleProvider);
+      setActiveLocalUid(null);
+      setAuthModalOpen(false);
       showFeedback('success', 'Berhasil masuk dengan akun Google Anda.');
+      return true;
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Gagal masuk dengan Google.';
-      showFeedback('error', `Autentikasi gagal: ${msg}`);
+      const mapped = mapFirebaseAuthError(error);
+      setAuthDiagnostic(mapped);
+      showFeedback('error', mapped.message);
+      return false;
     }
   }, [showFeedback]);
 
+  const signInWithCredentials = useCallback(
+    (email: string, password: string): { ok: boolean; error?: string } => {
+      const cleanEmail = email.trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        return { ok: false, error: 'Email dan kata sandi wajib diisi.' };
+      }
+
+      const expectedPass = localPasswords[cleanEmail];
+      const matchedUser = localState.users.find((u) => u.email.toLowerCase() === cleanEmail);
+
+      if (!matchedUser || !expectedPass || expectedPass !== password) {
+        return {
+          ok: false,
+          error: 'Email atau kata sandi tidak cocok. Periksa kembali kredensial akun Anda.',
+        };
+      }
+
+      setActiveLocalUid(matchedUser.uid);
+      setAuthDiagnostic(null);
+      setAuthModalOpen(false);
+
+      if (matchedUser.role === 'admin') {
+        setActiveTabState('admin');
+      } else if (matchedUser.role === 'staff') {
+        setActiveTabState('staff');
+      } else {
+        setActiveTabState('member');
+      }
+
+      showFeedback(
+        'success',
+        `Selamat datang, ${matchedUser.displayName} (Akses ${matchedUser.role.toUpperCase()}).`
+      );
+      return { ok: true };
+    },
+    [localPasswords, localState.users, showFeedback]
+  );
+
+  const registerMemberAccount = useCallback(
+    (displayName: string, email: string, password: string): { ok: boolean; error?: string } => {
+      const cleanName = displayName.trim();
+      const cleanEmail = email.trim().toLowerCase();
+
+      if (cleanName.length < 2) {
+        return { ok: false, error: 'Nama lengkap minimal 2 karakter.' };
+      }
+      if (!cleanEmail.includes('@') || cleanEmail.length < 5) {
+        return { ok: false, error: 'Masukkan alamat email yang valid.' };
+      }
+      if (password.length < 6) {
+        return { ok: false, error: 'Kata sandi minimal 6 karakter.' };
+      }
+
+      const exists = localState.users.some((u) => u.email.toLowerCase() === cleanEmail);
+      if (exists) {
+        return { ok: false, error: 'Email tersebut sudah terdaftar sebagai akun Perpustakaan Stoik.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const newProfile: UserProfile = {
+        uid: makeId('acc_member'),
+        displayName: cleanName.slice(0, 120),
+        email: cleanEmail.slice(0, 180),
+        role: 'member',
+        status: 'active',
+        memberCode: makeCode('MBR'),
+        activeLoansCount: 0,
+        totalUnpaidFine: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setLocalState((prev) => ({
+        ...prev,
+        users: [...prev.users, newProfile],
+      }));
+      setLocalPasswords((prev) => ({
+        ...prev,
+        [cleanEmail]: password,
+      }));
+      setActiveLocalUid(newProfile.uid);
+      setAuthModalOpen(false);
+      setActiveTabState('member');
+      showFeedback('success', `Akun Member ${newProfile.displayName} (${newProfile.memberCode}) berhasil dibuat.`);
+      return { ok: true };
+    },
+    [localState.users, showFeedback]
+  );
+
   const signOutUser = useCallback(async () => {
     try {
-      await signOut(auth);
+      if (authUser) {
+        await signOut(auth);
+      }
       setCloudBooks([]);
       setCloudLoans([]);
       setCloudReservations([]);
       setCloudTransactions([]);
       setCloudNotifications([]);
       setCloudUsers([]);
-      showFeedback('info', 'Anda telah keluar dari sesi Cloud. Beralih ke Mode Pratinjau Lokal.');
+      setActiveLocalUid(null);
+      setActiveTabState('catalog');
+      showFeedback('info', 'Anda telah keluar. Saat ini Anda berada dalam mode Pengunjung OPAC.');
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Gagal keluar.';
       showFeedback('error', msg);
     }
-  }, [showFeedback]);
+  }, [authUser, showFeedback]);
 
-  // Active data & persona resolution
+  // Active data resolution
   const books = isCloudMode ? cloudBooks : localState.books;
-  const users = isCloudMode ? (cloudUsers.length > 0 ? cloudUsers : cloudProfile ? [cloudProfile] : []) : localState.users;
+  const users = isCloudMode
+    ? cloudUsers.length > 0
+      ? cloudUsers
+      : cloudProfile
+        ? [cloudProfile]
+        : []
+    : localState.users;
   const loans = isCloudMode ? cloudLoans : localState.loans;
   const reservations = isCloudMode ? cloudReservations : localState.reservations;
   const transactions = isCloudMode ? cloudTransactions : localState.transactions;
   const storedNotifications = isCloudMode ? cloudNotifications : localState.notifications;
 
-  const currentUser = useMemo<UserProfile>(() => {
-    if (isCloudMode && cloudProfile) {
-      return cloudProfile;
-    }
-    const found = localState.users.find((u) => u.role === previewRole);
-    return found || localState.users[0];
-  }, [isCloudMode, cloudProfile, localState.users, previewRole]);
-
   const memberNotifications = useMemo(() => {
+    if (!currentUser) return [];
     const nowIso = new Date().toISOString();
     const targetMemberId = currentUser.uid;
     const autoAlerts = generateDueNotifications(loans, targetMemberId, nowIso).map((a) => ({
@@ -576,14 +826,13 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     }));
     const persisted = storedNotifications.filter((n) => n.memberId === targetMemberId);
     return [...autoAlerts, ...persisted].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [currentUser.uid, loans, readAutoNotifs, storedNotifications]);
+  }, [currentUser, loans, readAutoNotifs, storedNotifications]);
 
   const unreadNotificationCount = useMemo(
     () => memberNotifications.filter((n) => !n.read).length,
     [memberNotifications]
   );
 
-  // Actions
   const seedCatalogToCloud = useCallback(async () => {
     if (!isCloudMode || !authUser) return;
     try {
@@ -606,6 +855,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const borrowBook = useCallback(
     async (bookId: string, durationDays = DEFAULT_LOAN_DAYS): Promise<boolean> => {
+      if (!currentUser) {
+        setAuthModalOpen(true);
+        showFeedback('info', 'Silakan masuk ke akun Anda terlebih dahulu untuk meminjam buku.');
+        return false;
+      }
+
       const book = books.find((b) => b.id === bookId);
       if (!book) {
         showFeedback('error', 'Buku tidak ditemukan di katalog.');
@@ -720,7 +975,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         }));
       }
 
-      showFeedback('success', `Berhasil meminjam "${book.title}" (${loanCode}). Tenggat kembali ${due.toLocaleDateString('id-ID')}.`);
+      showFeedback(
+        'success',
+        `Berhasil meminjam "${book.title}" (${loanCode}). Tenggat kembali ${due.toLocaleDateString('id-ID')}.`
+      );
       return true;
     },
     [authUser, books, currentUser, isCloudMode, loans, showFeedback]
@@ -728,6 +986,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const reserveBook = useCallback(
     async (bookId: string): Promise<boolean> => {
+      if (!currentUser) {
+        setAuthModalOpen(true);
+        showFeedback('info', 'Silakan masuk ke akun Anda terlebih dahulu untuk memesan buku.');
+        return false;
+      }
+
       const book = books.find((b) => b.id === bookId);
       if (!book) {
         showFeedback('error', 'Buku tidak ditemukan.');
@@ -826,6 +1090,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const cancelReservation = useCallback(
     async (reservationId: string): Promise<boolean> => {
+      if (!currentUser) return false;
       const target = reservations.find((r) => r.id === reservationId);
       if (!target) return false;
       const book = books.find((b) => b.id === target.bookId);
@@ -864,11 +1129,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       showFeedback('info', `Reservasi "${target.bookTitle}" dibatalkan.`);
       return true;
     },
-    [authUser, books, isCloudMode, reservations, showFeedback]
+    [authUser, books, currentUser, isCloudMode, reservations, showFeedback]
   );
 
   const requestReturn = useCallback(
     async (loanId: string): Promise<boolean> => {
+      if (!currentUser) return false;
       const loan = loans.find((l) => l.id === loanId);
       if (!loan || loan.status === 'returned') return false;
       const nowIso = new Date().toISOString();
@@ -896,11 +1162,16 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       showFeedback('success', `Pengajuan pengembalian "${loan.bookTitle}" dikirim ke Meja Staff.`);
       return true;
     },
-    [authUser, isCloudMode, loans, showFeedback]
+    [authUser, currentUser, isCloudMode, loans, showFeedback]
   );
 
   const validateReturn = useCallback(
     async (loanId: string, condition: BookCondition): Promise<boolean> => {
+      if (!currentUser || (currentUser.role !== 'staff' && currentUser.role !== 'admin')) {
+        showFeedback('error', 'Hanya akun Staff atau Admin yang dapat memvalidasi pengembalian.');
+        return false;
+      }
+
       const loan = loans.find((l) => l.id === loanId);
       if (!loan || loan.status === 'returned') {
         showFeedback('error', 'Pinjaman tidak ditemukan atau sudah divalidasi.');
@@ -1042,6 +1313,11 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const markFinePaid = useCallback(
     async (loanId: string): Promise<boolean> => {
+      if (!currentUser || (currentUser.role !== 'staff' && currentUser.role !== 'admin')) {
+        showFeedback('error', 'Hanya akun Staff atau Admin yang dapat melunasi denda.');
+        return false;
+      }
+
       const loan = loans.find((l) => l.id === loanId);
       if (!loan || loan.finePaid || loan.fineAmount <= 0) return false;
       const nowIso = new Date().toISOString();
@@ -1101,7 +1377,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           transactions: [newTx, ...prev.transactions],
         }));
       }
-      showFeedback('success', `Denda sebesar ${formatRupiah(loan.fineAmount)} untuk ${loan.memberName} ditandai lunas.`);
+      showFeedback(
+        'success',
+        `Denda sebesar ${formatRupiah(loan.fineAmount)} untuk ${loan.memberName} ditandai lunas.`
+      );
       return true;
     },
     [authUser, currentUser, isCloudMode, loans, showFeedback, users]
@@ -1109,20 +1388,33 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const addBook = useCallback(
     async (input: BookFormInput): Promise<boolean> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        showFeedback('error', 'Hanya akun Admin yang berwenang menambah katalog.');
+        return false;
+      }
+
       const nowIso = new Date().toISOString();
       const bookId = makeId('book');
       const txId = makeId('tx');
       const status = deriveBookStatus(input.availableCopies, 'available');
+      const keywords = parseKeywordsInput(input.keywordsText);
+      const title = input.title.trim();
+      const author = input.author.trim();
 
       const newBook: Book = {
         id: bookId,
-        title: input.title.trim(),
-        author: input.author.trim(),
+        slug: slugifyBook(title, author),
+        title,
+        author,
         isbn: input.isbn.trim(),
+        callNumber: input.callNumber.trim(),
         category: input.category.trim(),
+        keywords: keywords.length > 0 ? keywords : [input.category.trim().toLowerCase()],
         publisher: input.publisher.trim(),
         publishYear: input.publishYear,
         pages: input.pages,
+        language: input.language.trim(),
+        edition: input.edition.trim(),
         shelfCode: input.shelfCode.trim(),
         synopsis: input.synopsis.trim(),
         coverUrl: input.coverUrl.trim(),
@@ -1171,7 +1463,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           transactions: [newTx, ...prev.transactions],
         }));
       }
-      showFeedback('success', `Buku "${newBook.title}" berhasil ditambahkan ke katalog.`);
+      showFeedback('success', `Buku "${newBook.title}" berhasil ditambahkan ke katalog OPAC.`);
       return true;
     },
     [authUser, currentUser, isCloudMode, showFeedback]
@@ -1179,20 +1471,36 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const updateBook = useCallback(
     async (bookId: string, input: BookFormInput): Promise<boolean> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        showFeedback('error', 'Hanya akun Admin yang berwenang mengubah katalog.');
+        return false;
+      }
+
       const existing = books.find((b) => b.id === bookId);
       if (!existing) return false;
       const nowIso = new Date().toISOString();
       const txId = makeId('tx');
-      const nextStatus = deriveBookStatus(input.availableCopies, existing.status === 'archived' ? 'available' : existing.status);
+      const nextStatus = deriveBookStatus(
+        input.availableCopies,
+        existing.status === 'archived' ? 'available' : existing.status
+      );
+      const keywords = parseKeywordsInput(input.keywordsText);
+      const title = input.title.trim();
+      const author = input.author.trim();
 
       const updatedFields = {
-        title: input.title.trim(),
-        author: input.author.trim(),
+        slug: slugifyBook(title, author),
+        title,
+        author,
         isbn: input.isbn.trim(),
+        callNumber: input.callNumber.trim(),
         category: input.category.trim(),
+        keywords: keywords.length > 0 ? keywords : existing.keywords,
         publisher: input.publisher.trim(),
         publishYear: input.publishYear,
         pages: input.pages,
+        language: input.language.trim(),
+        edition: input.edition.trim(),
         shelfCode: input.shelfCode.trim(),
         synopsis: input.synopsis.trim(),
         coverUrl: input.coverUrl.trim(),
@@ -1247,16 +1555,42 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const archiveBook = useCallback(
     async (bookId: string): Promise<boolean> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        showFeedback('error', 'Hanya akun Admin yang berwenang mengarsipkan buku.');
+        return false;
+      }
+
       const existing = books.find((b) => b.id === bookId);
       if (!existing) return false;
       const nowIso = new Date().toISOString();
+      const txId = makeId('tx');
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'catalog_update',
+        bookId,
+        bookTitle: existing.title,
+        memberId: '',
+        memberName: '-',
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: 0,
+        notes: 'Buku diarsipkan dari katalog OPAC oleh Admin',
+        createdAt: nowIso,
+      };
 
       if (isCloudMode && authUser) {
         try {
-          await updateDoc(doc(db, 'books', bookId), {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'books', bookId), {
             status: 'archived',
             updatedAt: serverTimestamp(),
           });
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
         } catch (err) {
           handleFirestoreError(err, OperationType.UPDATE, `books/${bookId}`);
         }
@@ -1266,16 +1600,135 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           books: prev.books.map((b) =>
             b.id === bookId ? { ...b, status: 'archived', updatedAt: nowIso } : b
           ),
+          transactions: [newTx, ...prev.transactions],
         }));
       }
-      showFeedback('info', `Buku "${existing.title}" diarsipkan dari katalog publik.`);
+      showFeedback('info', `Buku "${existing.title}" diarsipkan dari katalog OPAC.`);
       return true;
     },
-    [authUser, books, isCloudMode, showFeedback]
+    [authUser, books, currentUser, isCloudMode, showFeedback]
+  );
+
+  const restoreBook = useCallback(
+    async (bookId: string): Promise<boolean> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        showFeedback('error', 'Hanya akun Admin yang berwenang memulihkan koleksi.');
+        return false;
+      }
+
+      const existing = books.find((b) => b.id === bookId);
+      if (!existing) return false;
+      const nowIso = new Date().toISOString();
+      const txId = makeId('tx');
+      const restoredStatus = deriveBookStatus(existing.availableCopies, 'available');
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'catalog_update',
+        bookId,
+        bookTitle: existing.title,
+        memberId: '',
+        memberName: '-',
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: 0,
+        notes: 'Buku dipulihkan kembali ke katalog OPAC oleh Admin',
+        createdAt: nowIso,
+      };
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'books', bookId), {
+            status: restoredStatus,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `books/${bookId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          books: prev.books.map((b) =>
+            b.id === bookId ? { ...b, status: restoredStatus, updatedAt: nowIso } : b
+          ),
+          transactions: [newTx, ...prev.transactions],
+        }));
+      }
+      showFeedback('success', `Buku "${existing.title}" dipulihkan ke katalog OPAC.`);
+      return true;
+    },
+    [authUser, books, currentUser, isCloudMode, showFeedback]
+  );
+
+  const deleteBook = useCallback(
+    async (bookId: string): Promise<boolean> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        showFeedback('error', 'Hanya akun Admin yang berwenang menghapus koleksi.');
+        return false;
+      }
+
+      const existing = books.find((b) => b.id === bookId);
+      if (!existing) return false;
+
+      const guard = canDeleteBook(bookId, loans);
+      if (!guard.ok) {
+        showFeedback('error', guard.reason || 'Buku tidak dapat dihapus.');
+        return false;
+      }
+
+      const nowIso = new Date().toISOString();
+      const txId = makeId('tx');
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'catalog_update',
+        bookId,
+        bookTitle: existing.title,
+        memberId: '',
+        memberName: '-',
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: 0,
+        notes: 'Penghapusan permanen koleksi buku oleh Admin',
+        createdAt: nowIso,
+      };
+
+      if (isCloudMode && authUser) {
+        try {
+          await deleteDoc(doc(db, 'books', bookId));
+          await setDoc(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `books/${bookId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          books: prev.books.filter((b) => b.id !== bookId),
+          transactions: [newTx, ...prev.transactions],
+        }));
+      }
+      showFeedback('info', `Koleksi "${existing.title}" telah dihapus permanen.`);
+      return true;
+    },
+    [authUser, books, currentUser, isCloudMode, loans, showFeedback]
   );
 
   const updateMemberAccount = useCallback(
     async (uid: string, role: UserRole, status: MemberStatus): Promise<boolean> => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        showFeedback('error', 'Hanya akun Admin yang berwenang mengubah peran peminjam.');
+        return false;
+      }
+
       const nowIso = new Date().toISOString();
       if (isCloudMode && authUser) {
         try {
@@ -1298,11 +1751,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       showFeedback('success', 'Data peran dan status peminjam berhasil diperbarui.');
       return true;
     },
-    [authUser, isCloudMode, showFeedback]
+    [authUser, currentUser, isCloudMode, showFeedback]
   );
 
   const markNotificationRead = useCallback(
     async (notificationId: string) => {
+      if (!currentUser) return;
       if (notificationId.startsWith('auto_')) {
         setReadAutoNotifs((prev) => (prev.includes(notificationId) ? prev : [...prev, notificationId]));
         return;
@@ -1322,10 +1776,11 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         }));
       }
     },
-    [authUser, isCloudMode]
+    [authUser, currentUser, isCloudMode]
   );
 
   const markAllNotificationsRead = useCallback(async () => {
+    if (!currentUser) return;
     const autoIds = memberNotifications
       .filter((n) => n.id.startsWith('auto_') && !n.read)
       .map((n) => n.id);
@@ -1354,7 +1809,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         ),
       }));
     }
-  }, [authUser, currentUser.uid, isCloudMode, memberNotifications]);
+  }, [authUser, currentUser, isCloudMode, memberNotifications]);
 
   const resetLocalDemo = useCallback(() => {
     const fresh: LocalSnapshotState = {
@@ -1366,8 +1821,9 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       notifications: createSeedNotifications(),
     };
     setLocalState(fresh);
+    setLocalPasswords(loadLocalPasswords());
     setReadAutoNotifs([]);
-    showFeedback('info', 'Data simulasi lokal dikembalikan ke kondisi awal.');
+    showFeedback('info', 'Data perpustakaan lokal dikembalikan ke kondisi awal.');
   }, [showFeedback]);
 
   const value: LibraryContextValue = {
@@ -1375,14 +1831,20 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     toggleTheme,
     activeTab,
     setActiveTab,
+    authModalOpen,
+    openAuthModal,
+    closeAuthModal,
+    authDiagnostic,
+    clearAuthDiagnostic,
     authUser,
     authReady,
     isCloudMode,
+    isAuthenticated,
     isLoadingData,
     currentUser,
-    previewRole,
-    setPreviewRole,
     signInWithGoogle,
+    signInWithCredentials,
+    registerMemberAccount,
     signOutUser,
     books,
     users,
@@ -1402,6 +1864,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     addBook,
     updateBook,
     archiveBook,
+    restoreBook,
+    deleteBook,
     updateMemberAccount,
     markNotificationRead,
     markAllNotificationsRead,

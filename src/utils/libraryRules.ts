@@ -6,8 +6,12 @@ import type {
   LibraryNotification,
   Loan,
   LoanStatus,
+  OpacSearchScope,
+  OpacSortBy,
   Reservation,
   TransactionLog,
+  UserRole,
+  WorkspaceTab,
 } from '../types/library';
 
 export const DAILY_LATE_FEE_IDR = 2000;
@@ -100,14 +104,187 @@ export function deriveBookStatus(availableCopies: number, currentStatus: BookSta
   return availableCopies > 0 ? 'available' : 'out_of_stock';
 }
 
+export function slugifyBook(title: string, author: string): string {
+  const combined = `${title} ${author}`
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-');
+  return combined.slice(0, 180) || 'buku-stoik';
+}
+
+export function parseKeywordsInput(raw: string): string[] {
+  const items = raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0 && s.length <= 64);
+  return Array.from(new Set(items)).slice(0, 12);
+}
+
+export function canAccessWorkspaceTab(
+  isAuthenticated: boolean,
+  role: UserRole | null,
+  tab: WorkspaceTab
+): boolean {
+  if (tab === 'catalog') {
+    return true;
+  }
+  if (!isAuthenticated || !role) {
+    return false;
+  }
+  if (tab === 'member') {
+    return role === 'member' || role === 'staff' || role === 'admin';
+  }
+  if (tab === 'staff') {
+    return role === 'staff' || role === 'admin';
+  }
+  if (tab === 'admin') {
+    return role === 'admin';
+  }
+  return false;
+}
+
+export interface OpacSearchOptions {
+  query: string;
+  scope: OpacSearchScope;
+  category: string;
+  availability: 'all' | 'available' | 'out_of_stock';
+  sortBy: OpacSortBy;
+}
+
+export function searchOpacBooks(books: Book[], options: OpacSearchOptions): Book[] {
+  const q = options.query.trim().toLowerCase();
+  const terms = q.split(/\s+/).filter(Boolean);
+
+  const scored: { book: Book; score: number }[] = [];
+
+  for (const book of books) {
+    if (book.status === 'archived') continue;
+    if (options.category !== 'Semua' && book.category !== options.category) continue;
+    if (options.availability === 'available' && book.availableCopies < 1) continue;
+    if (options.availability === 'out_of_stock' && book.availableCopies > 0) continue;
+
+    if (terms.length === 0) {
+      scored.push({ book, score: 1 });
+      continue;
+    }
+
+    const titleLower = book.title.toLowerCase();
+    const authorLower = book.author.toLowerCase();
+    const keywordsJoined = book.keywords.join(' ').toLowerCase();
+    const categoryLower = book.category.toLowerCase();
+    const synopsisLower = book.synopsis.toLowerCase();
+    const identifierLower = `${book.isbn} ${book.callNumber} ${book.shelfCode}`.toLowerCase();
+
+    let totalScore = 0;
+    let matchesAllTerms = true;
+
+    for (const term of terms) {
+      let termScore = 0;
+      if (options.scope === 'title') {
+        if (titleLower.includes(term)) termScore += 10;
+      } else if (options.scope === 'author') {
+        if (authorLower.includes(term)) termScore += 10;
+      } else if (options.scope === 'keywords') {
+        if (keywordsJoined.includes(term)) termScore += 10;
+        if (categoryLower.includes(term)) termScore += 5;
+        if (synopsisLower.includes(term)) termScore += 3;
+      } else if (options.scope === 'identifier') {
+        if (identifierLower.includes(term)) termScore += 10;
+      } else {
+        if (titleLower.includes(term)) termScore += 10;
+        if (authorLower.includes(term)) termScore += 8;
+        if (keywordsJoined.includes(term)) termScore += 7;
+        if (categoryLower.includes(term)) termScore += 4;
+        if (synopsisLower.includes(term)) termScore += 2;
+        if (identifierLower.includes(term)) termScore += 5;
+      }
+
+      if (termScore === 0) {
+        matchesAllTerms = false;
+        break;
+      }
+      totalScore += termScore;
+    }
+
+    if (matchesAllTerms) {
+      scored.push({ book, score: totalScore });
+    }
+  }
+
+  scored.sort((a, b) => {
+    switch (options.sortBy) {
+      case 'title_asc':
+        return a.book.title.localeCompare(b.book.title, 'id');
+      case 'year_desc':
+        return b.book.publishYear - a.book.publishYear;
+      case 'available_desc':
+        return b.book.availableCopies - a.book.availableCopies;
+      case 'relevance':
+      default:
+        if (b.score !== a.score) return b.score - a.score;
+        return b.book.availableCopies - a.book.availableCopies;
+    }
+  });
+
+  return scored.map((item) => item.book);
+}
+
+export function extractPopularThemes(books: Book[], limit = 10): string[] {
+  const counts = new Map<string, number>();
+  for (const book of books) {
+    if (book.status === 'archived') continue;
+    for (const kw of book.keywords) {
+      const clean = kw.trim().toLowerCase();
+      if (!clean) continue;
+      counts.set(clean, (counts.get(clean) || 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([kw]) => kw);
+}
+
+export const MAX_COVER_URL_LENGTH = 120_000;
+
+export function isValidCoverUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (value.length < 1 || value.length > MAX_COVER_URL_LENGTH) {
+    return false;
+  }
+  return (
+    value.startsWith('https://') ||
+    value.startsWith('http://') ||
+    value.startsWith('/') ||
+    value.startsWith('data:image/')
+  );
+}
+
+export function canDeleteBook(bookId: string, loans: Loan[]): { ok: boolean; reason?: string } {
+  const hasActiveLoan = loans.some((l) => l.bookId === bookId && l.status !== 'returned');
+  if (hasActiveLoan) {
+    return {
+      ok: false,
+      reason: 'Buku masih memiliki pinjaman aktif atau tertunda. Selesaikan pengembalian atau arsipkan terlebih dahulu.',
+    };
+  }
+  return { ok: true };
+}
+
 export function validateBookForm(input: BookFormInput): Record<string, string> {
   const errors: Record<string, string> = {};
 
   const title = input.title.trim();
   const author = input.author.trim();
   const isbn = input.isbn.trim();
+  const callNumber = input.callNumber.trim();
   const category = input.category.trim();
+  const keywords = parseKeywordsInput(input.keywordsText);
   const publisher = input.publisher.trim();
+  const language = input.language.trim();
+  const edition = input.edition.trim();
   const shelfCode = input.shelfCode.trim();
   const synopsis = input.synopsis.trim();
   const coverUrl = input.coverUrl.trim();
@@ -121,8 +298,14 @@ export function validateBookForm(input: BookFormInput): Record<string, string> {
   if (isbn.length < 5 || isbn.length > 32) {
     errors.isbn = 'ISBN wajib diisi (5–32 karakter).';
   }
+  if (callNumber.length < 2 || callNumber.length > 32) {
+    errors.callNumber = 'Nomor panggil OPAC wajib diisi (2–32 karakter).';
+  }
   if (category.length < 1 || category.length > 64) {
-    errors.category = 'Kategori wajib dipilih.';
+    errors.category = 'Nama koleksi / kategori wajib diisi (1–64 karakter).';
+  }
+  if (keywords.length < 1) {
+    errors.keywordsText = 'Minimal 1 kata kunci tema wajib diisi (pisahkan dengan koma).';
   }
   if (publisher.length < 1 || publisher.length > 120) {
     errors.publisher = 'Penerbit wajib diisi.';
@@ -133,14 +316,24 @@ export function validateBookForm(input: BookFormInput): Record<string, string> {
   if (!Number.isInteger(input.pages) || input.pages < 1 || input.pages > 10000) {
     errors.pages = 'Jumlah halaman harus antara 1 dan 10.000.';
   }
+  if (language.length < 2 || language.length > 32) {
+    errors.language = 'Bahasa buku wajib diisi.';
+  }
+  if (edition.length < 1 || edition.length > 64) {
+    errors.edition = 'Edisi buku wajib diisi.';
+  }
   if (shelfCode.length < 1 || shelfCode.length > 32) {
     errors.shelfCode = 'Kode rak wajib diisi.';
   }
   if (synopsis.length < 1 || synopsis.length > 2000) {
-    errors.synopsis = 'Sinopsis wajib diisi (maksimal 2000 karakter).';
+    errors.synopsis = 'Deskripsi / sinopsis buku wajib diisi (maksimal 2000 karakter).';
   }
-  if (coverUrl.length < 1 || coverUrl.length > 500) {
-    errors.coverUrl = 'URL sampul buku wajib diisi.';
+  if (coverUrl.length < 1) {
+    errors.coverUrl = 'Gambar sampul buku wajib diisi atau diunggah.';
+  } else if (coverUrl.length > MAX_COVER_URL_LENGTH) {
+    errors.coverUrl = 'Ukuran gambar atau URL sampul melebihi batas (120 KB).';
+  } else if (!isValidCoverUrl(coverUrl)) {
+    errors.coverUrl = 'URL sampul harus diawali https://, http://, /, atau unggahan gambar valid.';
   }
   if (!Number.isInteger(input.totalCopies) || input.totalCopies < 0 || input.totalCopies > 5000) {
     errors.totalCopies = 'Total eksemplar harus berupa bilangan bulat 0–5000.';

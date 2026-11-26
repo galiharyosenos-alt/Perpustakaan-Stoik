@@ -83,28 +83,34 @@ service cloud.firestore {
 
     function isValidBook(data) {
       return data.keys().hasAll([
-        'id', 'title', 'author', 'isbn', 'category', 'publisher',
-        'publishYear', 'pages', 'shelfCode', 'synopsis', 'coverUrl',
-        'totalCopies', 'availableCopies', 'reservedCopies', 'status',
-        'createdAt', 'updatedAt'
+        'id', 'slug', 'title', 'author', 'isbn', 'callNumber', 'category', 'keywords',
+        'publisher', 'publishYear', 'pages', 'language', 'edition', 'shelfCode',
+        'synopsis', 'coverUrl', 'totalCopies', 'availableCopies', 'reservedCopies',
+        'status', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'id', 'title', 'author', 'isbn', 'category', 'publisher',
-        'publishYear', 'pages', 'shelfCode', 'synopsis', 'coverUrl',
-        'totalCopies', 'availableCopies', 'reservedCopies', 'status',
-        'createdAt', 'updatedAt'
+        'id', 'slug', 'title', 'author', 'isbn', 'callNumber', 'category', 'keywords',
+        'publisher', 'publishYear', 'pages', 'language', 'edition', 'shelfCode',
+        'synopsis', 'coverUrl', 'totalCopies', 'availableCopies', 'reservedCopies',
+        'status', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.id)
+      && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 200
       && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
       && data.author is string && data.author.size() >= 1 && data.author.size() <= 150
       && data.isbn is string && data.isbn.size() >= 5 && data.isbn.size() <= 32
+      && data.callNumber is string && data.callNumber.size() >= 2 && data.callNumber.size() <= 32
       && data.category is string && data.category.size() >= 1 && data.category.size() <= 64
+      && data.keywords is list && data.keywords.size() >= 1 && data.keywords.size() <= 12
+      && data.keywords[0] is string && data.keywords[0].size() >= 1 && data.keywords[0].size() <= 64
       && data.publisher is string && data.publisher.size() >= 1 && data.publisher.size() <= 120
       && data.publishYear is int && data.publishYear >= 1000 && data.publishYear <= 2100
       && data.pages is int && data.pages >= 1 && data.pages <= 10000
+      && data.language is string && data.language.size() >= 2 && data.language.size() <= 32
+      && data.edition is string && data.edition.size() >= 1 && data.edition.size() <= 64
       && data.shelfCode is string && data.shelfCode.size() >= 1 && data.shelfCode.size() <= 32
       && data.synopsis is string && data.synopsis.size() >= 1 && data.synopsis.size() <= 2000
-      && data.coverUrl is string && data.coverUrl.size() >= 1 && data.coverUrl.size() <= 500
+      && data.coverUrl is string && data.coverUrl.size() >= 1 && data.coverUrl.size() <= 120000
       && data.totalCopies is int && data.totalCopies >= 0 && data.totalCopies <= 5000
       && data.availableCopies is int && data.availableCopies >= 0 && data.availableCopies <= data.totalCopies
       && data.reservedCopies is int && data.reservedCopies >= 0 && data.reservedCopies <= 5000
