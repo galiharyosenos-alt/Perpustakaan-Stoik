@@ -1,0 +1,467 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'galiharyosenos@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isVerifiedUser() && hasUserDoc() && getUserRole() == 'admin');
+    }
+
+    function isStaff() {
+      return isVerifiedUser() && hasUserDoc() && getUserRole() == 'staff';
+    }
+
+    function isStaffOrAdmin() {
+      return isAdmin() || isStaff();
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'email', 'role', 'status',
+        'memberCode', 'activeLoansCount', 'totalUnpaidFine',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'displayName', 'email', 'role', 'status',
+        'memberCode', 'activeLoansCount', 'totalUnpaidFine',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.uid)
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+      && data.role in ['member', 'staff', 'admin']
+      && data.status in ['active', 'suspended']
+      && data.memberCode is string && data.memberCode.size() >= 3 && data.memberCode.size() <= 32
+      && data.activeLoansCount is int && data.activeLoansCount >= 0 && data.activeLoansCount <= 50
+      && (data.totalUnpaidFine is int || data.totalUnpaidFine is float) && data.totalUnpaidFine >= 0 && data.totalUnpaidFine <= 100000000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidBook(data) {
+      return data.keys().hasAll([
+        'id', 'title', 'author', 'isbn', 'category', 'publisher',
+        'publishYear', 'pages', 'shelfCode', 'synopsis', 'coverUrl',
+        'totalCopies', 'availableCopies', 'reservedCopies', 'status',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'title', 'author', 'isbn', 'category', 'publisher',
+        'publishYear', 'pages', 'shelfCode', 'synopsis', 'coverUrl',
+        'totalCopies', 'availableCopies', 'reservedCopies', 'status',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+      && data.author is string && data.author.size() >= 1 && data.author.size() <= 150
+      && data.isbn is string && data.isbn.size() >= 5 && data.isbn.size() <= 32
+      && data.category is string && data.category.size() >= 1 && data.category.size() <= 64
+      && data.publisher is string && data.publisher.size() >= 1 && data.publisher.size() <= 120
+      && data.publishYear is int && data.publishYear >= 1000 && data.publishYear <= 2100
+      && data.pages is int && data.pages >= 1 && data.pages <= 10000
+      && data.shelfCode is string && data.shelfCode.size() >= 1 && data.shelfCode.size() <= 32
+      && data.synopsis is string && data.synopsis.size() >= 1 && data.synopsis.size() <= 2000
+      && data.coverUrl is string && data.coverUrl.size() >= 1 && data.coverUrl.size() <= 500
+      && data.totalCopies is int && data.totalCopies >= 0 && data.totalCopies <= 5000
+      && data.availableCopies is int && data.availableCopies >= 0 && data.availableCopies <= data.totalCopies
+      && data.reservedCopies is int && data.reservedCopies >= 0 && data.reservedCopies <= 5000
+      && data.status in ['available', 'out_of_stock', 'archived']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidLoan(data) {
+      return data.keys().hasAll([
+        'id', 'loanCode', 'bookId', 'bookTitle', 'bookAuthor', 'bookIsbn',
+        'memberId', 'memberName', 'memberCode', 'borrowedAt', 'dueAt',
+        'returnedAt', 'returnRequestedAt', 'conditionOnReturn', 'status',
+        'lateDays', 'fineAmount', 'finePaid', 'validatedBy',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'loanCode', 'bookId', 'bookTitle', 'bookAuthor', 'bookIsbn',
+        'memberId', 'memberName', 'memberCode', 'borrowedAt', 'dueAt',
+        'returnedAt', 'returnRequestedAt', 'conditionOnReturn', 'status',
+        'lateDays', 'fineAmount', 'finePaid', 'validatedBy',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && data.loanCode is string && data.loanCode.size() >= 3 && data.loanCode.size() <= 32
+      && isValidId(data.bookId)
+      && data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 200
+      && data.bookAuthor is string && data.bookAuthor.size() >= 1 && data.bookAuthor.size() <= 150
+      && data.bookIsbn is string && data.bookIsbn.size() >= 5 && data.bookIsbn.size() <= 32
+      && isValidId(data.memberId)
+      && data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 120
+      && data.memberCode is string && data.memberCode.size() >= 3 && data.memberCode.size() <= 32
+      && data.borrowedAt is string && data.borrowedAt.size() >= 10 && data.borrowedAt.size() <= 64
+      && data.dueAt is string && data.dueAt.size() >= 10 && data.dueAt.size() <= 64
+      && data.returnedAt is string && data.returnedAt.size() <= 64
+      && data.returnRequestedAt is string && data.returnRequestedAt.size() <= 64
+      && data.conditionOnReturn in ['none', 'good', 'minor_wear', 'damaged']
+      && data.status in ['active', 'return_requested', 'returned', 'overdue']
+      && data.lateDays is int && data.lateDays >= 0 && data.lateDays <= 3650
+      && (data.fineAmount is int || data.fineAmount is float) && data.fineAmount >= 0 && data.fineAmount <= 50000000
+      && data.finePaid is bool
+      && data.validatedBy is string && data.validatedBy.size() <= 120
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidReservation(data) {
+      return data.keys().hasAll([
+        'id', 'reservationCode', 'bookId', 'bookTitle', 'bookAuthor',
+        'memberId', 'memberName', 'memberCode', 'status', 'queuePosition',
+        'reservedAt', 'expiresAt', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'reservationCode', 'bookId', 'bookTitle', 'bookAuthor',
+        'memberId', 'memberName', 'memberCode', 'status', 'queuePosition',
+        'reservedAt', 'expiresAt', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && data.reservationCode is string && data.reservationCode.size() >= 3 && data.reservationCode.size() <= 32
+      && isValidId(data.bookId)
+      && data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 200
+      && data.bookAuthor is string && data.bookAuthor.size() >= 1 && data.bookAuthor.size() <= 150
+      && isValidId(data.memberId)
+      && data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 120
+      && data.memberCode is string && data.memberCode.size() >= 3 && data.memberCode.size() <= 32
+      && data.status in ['waiting', 'ready', 'fulfilled', 'cancelled']
+      && data.queuePosition is int && data.queuePosition >= 1 && data.queuePosition <= 1000
+      && data.reservedAt is string && data.reservedAt.size() >= 10 && data.reservedAt.size() <= 64
+      && data.expiresAt is string && data.expiresAt.size() >= 10 && data.expiresAt.size() <= 64
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll([
+        'id', 'type', 'bookId', 'bookTitle', 'memberId', 'memberName',
+        'actorId', 'actorName', 'amount', 'notes', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'type', 'bookId', 'bookTitle', 'memberId', 'memberName',
+        'actorId', 'actorName', 'amount', 'notes', 'createdAt'
+      ])
+      && isValidId(data.id)
+      && data.type in ['borrow', 'reserve', 'return', 'fine_paid', 'catalog_add', 'catalog_update']
+      && data.bookId is string && data.bookId.size() <= 128
+      && data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 200
+      && data.memberId is string && data.memberId.size() <= 128
+      && data.memberName is string && data.memberName.size() <= 120
+      && isValidId(data.actorId)
+      && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+      && (data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 50000000
+      && data.notes is string && data.notes.size() <= 300
+      && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+        'id', 'memberId', 'loanId', 'bookTitle', 'type',
+        'title', 'message', 'read', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'id', 'memberId', 'loanId', 'bookTitle', 'type',
+        'title', 'message', 'read', 'createdAt'
+      ])
+      && isValidId(data.id)
+      && isValidId(data.memberId)
+      && data.loanId is string && data.loanId.size() <= 128
+      && data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 200
+      && data.type in ['due_soon', 'overdue', 'reservation_ready', 'return_validated']
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 150
+      && data.message is string && data.message.size() >= 1 && data.message.size() <= 400
+      && data.read is bool
+      && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Users (PII Protected)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (isOwner(userId) || isStaffOrAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().activeLoansCount == 0
+        && incoming().totalUnpaidFine == 0
+        && incoming().status == 'active'
+        && (incoming().role == 'member' || (isBootstrappedAdmin() && incoming().role == 'admin'));
+
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().memberCode == existing().memberCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+          || (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['activeLoansCount', 'updatedAt'])
+            && incoming().activeLoansCount == existing().activeLoansCount + 1
+          )
+          || (
+            isStaff()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['activeLoansCount', 'totalUnpaidFine', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 2. Books (Catalog & Real-Time Inventory)
+    match /books/{bookId} {
+      allow get: if isValidId(bookId) && (existing().status != 'archived' || isStaffOrAdmin());
+      allow list: if resource.data.status != 'archived' || isBootstrappedAdmin();
+
+      allow create: if isValidId(bookId)
+        && isAdmin()
+        && isValidBook(incoming())
+        && incoming().id == bookId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(bookId)
+        && isVerifiedUser()
+        && isValidBook(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isStaff()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['availableCopies', 'reservedCopies', 'status', 'updatedAt'])
+          )
+          || (
+            // Member online borrow: decrement availableCopies by 1, sync status strictly
+            existing().status == 'available'
+            && existing().availableCopies >= 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['availableCopies', 'status', 'updatedAt'])
+            && incoming().availableCopies == existing().availableCopies - 1
+            && incoming().status in ['available', 'out_of_stock']
+          )
+          || (
+            // Member online reservation: increment reservedCopies by 1
+            existing().status != 'archived'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['reservedCopies', 'updatedAt'])
+            && incoming().reservedCopies == existing().reservedCopies + 1
+          )
+          || (
+            // Member cancel reservation: decrement reservedCopies by 1
+            existing().reservedCopies >= 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['reservedCopies', 'updatedAt'])
+            && incoming().reservedCopies == existing().reservedCopies - 1
+          )
+        );
+
+      allow delete: if isValidId(bookId) && isAdmin();
+    }
+
+    // 3. Loans (Online Borrowing, Return Requests & Staff Validation)
+    match /loans/{loanId} {
+      allow get: if isValidId(loanId) && isSignedIn() && (existing().memberId == request.auth.uid || isStaffOrAdmin());
+      allow list: if isSignedIn() && (resource.data.memberId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(loanId)
+        && isVerifiedUser()
+        && isValidLoan(incoming())
+        && incoming().id == loanId
+        && incoming().memberId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().returnedAt == ''
+        && incoming().returnRequestedAt == ''
+        && incoming().conditionOnReturn == 'none'
+        && incoming().lateDays == 0
+        && incoming().fineAmount == 0
+        && incoming().finePaid == false
+        && incoming().validatedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/books/$(incoming().bookId));
+
+      allow update: if isValidId(loanId)
+        && isVerifiedUser()
+        && isValidLoan(incoming())
+        && incoming().id == existing().id
+        && incoming().bookId == existing().bookId
+        && incoming().memberId == existing().memberId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            // Member requests return while loan is active or overdue
+            existing().memberId == request.auth.uid
+            && existing().status in ['active', 'overdue']
+            && incoming().status == 'return_requested'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'returnRequestedAt', 'updatedAt'])
+          )
+          || (
+            // Staff validates return
+            isStaff()
+            && existing().status in ['active', 'overdue', 'return_requested']
+            && incoming().status == 'returned'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'returnedAt', 'conditionOnReturn', 'lateDays',
+              'fineAmount', 'finePaid', 'validatedBy', 'updatedAt'
+            ])
+          )
+          || (
+            // Staff marks fine paid on returned/overdue loan
+            isStaff()
+            && existing().fineAmount > 0
+            && incoming().finePaid == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['finePaid', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(loanId) && isAdmin();
+    }
+
+    // 4. Reservations (Pesan Buku)
+    match /reservations/{reservationId} {
+      allow get: if isValidId(reservationId) && isSignedIn() && (existing().memberId == request.auth.uid || isStaffOrAdmin());
+      allow list: if isSignedIn() && (resource.data.memberId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(reservationId)
+        && isVerifiedUser()
+        && isValidReservation(incoming())
+        && incoming().id == reservationId
+        && incoming().memberId == request.auth.uid
+        && incoming().status == 'waiting'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/books/$(incoming().bookId));
+
+      allow update: if isValidId(reservationId)
+        && isVerifiedUser()
+        && isValidReservation(incoming())
+        && incoming().id == existing().id
+        && incoming().bookId == existing().bookId
+        && incoming().memberId == existing().memberId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().memberId == request.auth.uid
+            && existing().status in ['waiting', 'ready']
+            && incoming().status == 'cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          || (
+            isStaff()
+            && existing().status in ['waiting', 'ready']
+            && incoming().status in ['ready', 'fulfilled', 'cancelled']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(reservationId) && isAdmin();
+    }
+
+    // 5. Real-Time Transaction Reports
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isSignedIn() && (existing().memberId == request.auth.uid || existing().actorId == request.auth.uid || isStaffOrAdmin());
+      allow list: if isSignedIn() && (resource.data.memberId == request.auth.uid || resource.data.actorId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(transactionId)
+        && isVerifiedUser()
+        && isValidTransaction(incoming())
+        && incoming().id == transactionId
+        && incoming().actorId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(transactionId) && isAdmin();
+    }
+
+    // 6. Member Notifications (Due-Date & Overdue Alerts)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (existing().memberId == request.auth.uid || isStaffOrAdmin());
+      allow list: if isSignedIn() && (resource.data.memberId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isValidId(notificationId)
+        && isVerifiedUser()
+        && isValidNotification(incoming())
+        && incoming().id == notificationId
+        && (incoming().memberId == request.auth.uid || isStaffOrAdmin())
+        && incoming().createdAt == request.time;
+
+      allow update: if isValidId(notificationId)
+        && isVerifiedUser()
+        && isValidNotification(incoming())
+        && incoming().id == existing().id
+        && incoming().memberId == existing().memberId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (
+            existing().memberId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+          )
+        );
+
+      allow delete: if isValidId(notificationId) && (isAdmin() || (isSignedIn() && existing().memberId == request.auth.uid));
+    }
+  }
+}

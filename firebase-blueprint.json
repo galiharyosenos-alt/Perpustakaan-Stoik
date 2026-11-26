@@ -1,0 +1,160 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Library user profile with RBAC role and circulation summary.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "role": { "type": "string", "enum": ["member", "staff", "admin"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "memberCode": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "activeLoansCount": { "type": "integer" },
+        "totalUnpaidFine": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "status", "memberCode", "activeLoansCount", "totalUnpaidFine", "createdAt", "updatedAt"]
+    },
+    "Book": {
+      "title": "Book",
+      "description": "Catalog book record synchronized with real-time inventory counts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "author": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "isbn": { "type": "string", "minLength": 5, "maxLength": 32 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "publisher": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "publishYear": { "type": "integer" },
+        "pages": { "type": "integer" },
+        "shelfCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "synopsis": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "coverUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "totalCopies": { "type": "integer" },
+        "availableCopies": { "type": "integer" },
+        "reservedCopies": { "type": "integer" },
+        "status": { "type": "string", "enum": ["available", "out_of_stock", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "author", "isbn", "category", "publisher", "publishYear", "pages", "shelfCode", "synopsis", "coverUrl", "totalCopies", "availableCopies", "reservedCopies", "status", "createdAt", "updatedAt"]
+    },
+    "Loan": {
+      "title": "Loan",
+      "description": "Book borrowing transaction with due date, return validation, and late fee tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "loanCode": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "bookId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "bookAuthor": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "bookIsbn": { "type": "string", "minLength": 5, "maxLength": 32 },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "memberCode": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "borrowedAt": { "type": "string", "format": "date-time" },
+        "dueAt": { "type": "string", "format": "date-time" },
+        "returnedAt": { "type": "string", "maxLength": 64 },
+        "returnRequestedAt": { "type": "string", "maxLength": 64 },
+        "conditionOnReturn": { "type": "string", "enum": ["none", "good", "minor_wear", "damaged"] },
+        "status": { "type": "string", "enum": ["active", "return_requested", "returned", "overdue"] },
+        "lateDays": { "type": "integer" },
+        "fineAmount": { "type": "number" },
+        "finePaid": { "type": "boolean" },
+        "validatedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "loanCode", "bookId", "bookTitle", "bookAuthor", "bookIsbn", "memberId", "memberName", "memberCode", "borrowedAt", "dueAt", "conditionOnReturn", "status", "lateDays", "fineAmount", "finePaid", "createdAt", "updatedAt"]
+    },
+    "Reservation": {
+      "title": "Reservation",
+      "description": "Member book reservation queue entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reservationCode": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "bookId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "bookAuthor": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "memberCode": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "status": { "type": "string", "enum": ["waiting", "ready", "fulfilled", "cancelled"] },
+        "queuePosition": { "type": "integer" },
+        "reservedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reservationCode", "bookId", "bookTitle", "bookAuthor", "memberId", "memberName", "memberCode", "status", "queuePosition", "reservedAt", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "TransactionLog": {
+      "title": "TransactionLog",
+      "description": "Real-time circulation and inventory transaction audit entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["borrow", "reserve", "return", "fine_paid", "catalog_add", "catalog_update"] },
+        "bookId": { "type": "string", "maxLength": 128 },
+        "bookTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "memberName": { "type": "string", "maxLength": 120 },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "amount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "bookTitle", "actorId", "actorName", "amount", "notes", "createdAt"]
+    },
+    "LibraryNotification": {
+      "title": "LibraryNotification",
+      "description": "Due-date, overdue, and reservation notifications for members.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "loanId": { "type": "string", "maxLength": 128 },
+        "bookTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "type": { "type": "string", "enum": ["due_soon", "overdue", "reservation_ready", "return_validated"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "memberId", "bookTitle", "type", "title", "message", "read", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Member, Staff, and Admin user profiles (PII protected by owner/staff/admin rules)."
+    },
+    "/books/{bookId}": {
+      "schema": { "$ref": "#/entities/Book" },
+      "description": "Digital & physical library catalog with real-time copy inventory."
+    },
+    "/loans/{loanId}": {
+      "schema": { "$ref": "#/entities/Loan" },
+      "description": "Active, return-requested, overdue, and returned book loans."
+    },
+    "/reservations/{reservationId}": {
+      "schema": { "$ref": "#/entities/Reservation" },
+      "description": "Member book reservation queue."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/TransactionLog" },
+      "description": "Real-time circulation and inventory audit feed for Admins and Staff."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/LibraryNotification" },
+      "description": "Member notifications for due dates, overdue fines, and returns."
+    }
+  }
+}

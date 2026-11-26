@@ -1,0 +1,6 @@
+{
+  "name": "Perpustakaan Stoik",
+  "description": "Perpustakaan digital minimalis dengan sistem peminjaman online, manajemen inventaris, validasi pengembalian, pemantauan denda, dan laporan transaksi real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

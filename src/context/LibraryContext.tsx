@@ -1,0 +1,1421 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import {
+  createSeedBooks,
+  createSeedLoans,
+  createSeedNotifications,
+  createSeedReservations,
+  createSeedTransactions,
+  createSeedUsers,
+} from '../data/seedLibrary';
+import type {
+  Book,
+  BookCondition,
+  BookFormInput,
+  LibraryNotification,
+  Loan,
+  MemberStatus,
+  Reservation,
+  ThemeMode,
+  TransactionLog,
+  UserProfile,
+  UserRole,
+  WorkspaceTab,
+} from '../types/library';
+import {
+  BOOK_CONDITION_LABELS,
+  calculateLateFee,
+  DEFAULT_LOAN_DAYS,
+  deriveBookStatus,
+  formatRupiah,
+  generateDueNotifications,
+} from '../utils/libraryRules';
+
+const LOCAL_STORAGE_KEY = 'perpustakaan_stoik_local_v1';
+const THEME_STORAGE_KEY = 'perpustakaan_stoik_theme';
+const READ_AUTO_NOTIFS_KEY = 'perpustakaan_stoik_read_auto_notifs';
+
+interface LocalSnapshotState {
+  books: Book[];
+  users: UserProfile[];
+  loans: Loan[];
+  reservations: Reservation[];
+  transactions: TransactionLog[];
+  notifications: LibraryNotification[];
+}
+
+function makeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
+function makeCode(prefix: string): string {
+  const num = Math.floor(100000 + Math.random() * 900000);
+  return `${prefix}-${num}`;
+}
+
+function timestampToIso(val: unknown): string {
+  if (val instanceof Timestamp) {
+    return val.toDate().toISOString();
+  }
+  if (typeof val === 'string') {
+    return val;
+  }
+  return new Date().toISOString();
+}
+
+function loadLocalSnapshot(): LocalSnapshotState {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as LocalSnapshotState;
+      if (Array.isArray(parsed.books) && Array.isArray(parsed.loans)) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Fallback to deterministic seed
+  }
+  return {
+    books: createSeedBooks(),
+    users: createSeedUsers(),
+    loans: createSeedLoans(),
+    reservations: createSeedReservations(),
+    transactions: createSeedTransactions(),
+    notifications: createSeedNotifications(),
+  };
+}
+
+function loadReadAutoNotifs(): string[] {
+  try {
+    const raw = localStorage.getItem(READ_AUTO_NOTIFS_KEY);
+    return raw ? (JSON.parse(raw) as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export interface ActionFeedback {
+  type: 'success' | 'error' | 'info';
+  message: string;
+}
+
+interface LibraryContextValue {
+  theme: ThemeMode;
+  toggleTheme: () => void;
+  activeTab: WorkspaceTab;
+  setActiveTab: (tab: WorkspaceTab) => void;
+  authUser: User | null;
+  authReady: boolean;
+  isCloudMode: boolean;
+  isLoadingData: boolean;
+  currentUser: UserProfile;
+  previewRole: UserRole;
+  setPreviewRole: (role: UserRole) => void;
+  signInWithGoogle: () => Promise<void>;
+  signOutUser: () => Promise<void>;
+  books: Book[];
+  users: UserProfile[];
+  loans: Loan[];
+  reservations: Reservation[];
+  transactions: TransactionLog[];
+  memberNotifications: LibraryNotification[];
+  unreadNotificationCount: number;
+  feedback: ActionFeedback | null;
+  clearFeedback: () => void;
+  borrowBook: (bookId: string, durationDays?: number) => Promise<boolean>;
+  reserveBook: (bookId: string) => Promise<boolean>;
+  cancelReservation: (reservationId: string) => Promise<boolean>;
+  requestReturn: (loanId: string) => Promise<boolean>;
+  validateReturn: (loanId: string, condition: BookCondition) => Promise<boolean>;
+  markFinePaid: (loanId: string) => Promise<boolean>;
+  addBook: (input: BookFormInput) => Promise<boolean>;
+  updateBook: (bookId: string, input: BookFormInput) => Promise<boolean>;
+  archiveBook: (bookId: string) => Promise<boolean>;
+  updateMemberAccount: (uid: string, role: UserRole, status: MemberStatus) => Promise<boolean>;
+  markNotificationRead: (notificationId: string) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
+  seedCatalogToCloud: () => Promise<void>;
+  resetLocalDemo: () => void;
+}
+
+const LibraryContext = createContext<LibraryContextValue | null>(null);
+
+export function LibraryProvider({ children }: { children: React.ReactNode }) {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark' || saved === 'light') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage failure
+    }
+    return 'light';
+  });
+
+  const [activeTab, setActiveTabState] = useState<WorkspaceTab>('catalog');
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudProfile, setCloudProfile] = useState<UserProfile | null>(null);
+  const [previewRole, setPreviewRole] = useState<UserRole>('member');
+
+  const setActiveTab = useCallback(
+    (tab: WorkspaceTab) => {
+      setActiveTabState(tab);
+      if (!authUser) {
+        if (tab === 'staff') setPreviewRole('staff');
+        else if (tab === 'admin') setPreviewRole('admin');
+        else if (tab === 'member') setPreviewRole('member');
+      }
+    },
+    [authUser]
+  );
+
+  const [localState, setLocalState] = useState<LocalSnapshotState>(() => loadLocalSnapshot());
+  const [cloudBooks, setCloudBooks] = useState<Book[]>([]);
+  const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
+  const [cloudLoans, setCloudLoans] = useState<Loan[]>([]);
+  const [cloudReservations, setCloudReservations] = useState<Reservation[]>([]);
+  const [cloudTransactions, setCloudTransactions] = useState<TransactionLog[]>([]);
+  const [cloudNotifications, setCloudNotifications] = useState<LibraryNotification[]>([]);
+  const [isLoadingData, setIsLoadingData] = useState(false);
+
+  const [readAutoNotifs, setReadAutoNotifs] = useState<string[]>(() => loadReadAutoNotifs());
+  const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+
+  const isCloudMode = Boolean(authUser && cloudProfile);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage error
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(localState));
+    } catch {
+      // Ignore storage error
+    }
+  }, [localState]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(READ_AUTO_NOTIFS_KEY, JSON.stringify(readAutoNotifs));
+    } catch {
+      // Ignore storage error
+    }
+  }, [readAutoNotifs]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+  }, []);
+
+  const showFeedback = useCallback((type: ActionFeedback['type'], message: string) => {
+    setFeedback({ type, message });
+  }, []);
+
+  const clearFeedback = useCallback(() => {
+    setFeedback(null);
+  }, []);
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      if (!user) {
+        setCloudProfile(null);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const userRef = doc(db, 'users', user.uid);
+        const snap = await getDoc(userRef);
+        const isBootAdmin =
+          user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
+          user.emailVerified;
+
+        if (!snap.exists()) {
+          const newProfile = {
+            uid: user.uid,
+            displayName: (user.displayName || user.email?.split('@')[0] || 'Anggota Stoik').slice(0, 120),
+            email: (user.email || '').slice(0, 180),
+            role: (isBootAdmin ? 'admin' : 'member') as UserRole,
+            status: 'active' as MemberStatus,
+            memberCode: makeCode(isBootAdmin ? 'ADM' : 'MBR'),
+            activeLoansCount: 0,
+            totalUnpaidFine: 0,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          await setDoc(userRef, newProfile);
+          const nowIso = new Date().toISOString();
+          setCloudProfile({
+            ...newProfile,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        } else {
+          const d = snap.data();
+          setCloudProfile({
+            uid: d.uid,
+            displayName: d.displayName,
+            email: d.email,
+            role: isBootAdmin ? 'admin' : d.role,
+            status: d.status,
+            memberCode: d.memberCode,
+            activeLoansCount: d.activeLoansCount ?? 0,
+            totalUnpaidFine: d.totalUnpaidFine ?? 0,
+            createdAt: timestampToIso(d.createdAt),
+            updatedAt: timestampToIso(d.updatedAt),
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsub();
+  }, []);
+
+  // Firestore real-time listeners (strictly after auth is ready & user is authenticated)
+  useEffect(() => {
+    if (!authReady || !authUser || !cloudProfile) {
+      return;
+    }
+
+    setIsLoadingData(true);
+    const isAdminOrBoot =
+      cloudProfile.role === 'admin' ||
+      (authUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() && authUser.emailVerified);
+
+    const unsubs: Array<() => void> = [];
+
+    const booksQ = isAdminOrBoot
+      ? query(collection(db, 'books'), orderBy('title', 'asc'))
+      : query(collection(db, 'books'), where('status', '!=', 'archived'));
+
+    unsubs.push(
+      onSnapshot(
+        booksQ,
+        (snap) => {
+          const list: Book[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: d.id,
+              title: d.title,
+              author: d.author,
+              isbn: d.isbn,
+              category: d.category,
+              publisher: d.publisher,
+              publishYear: d.publishYear,
+              pages: d.pages,
+              shelfCode: d.shelfCode,
+              synopsis: d.synopsis,
+              coverUrl: d.coverUrl,
+              totalCopies: d.totalCopies,
+              availableCopies: d.availableCopies,
+              reservedCopies: d.reservedCopies ?? 0,
+              status: d.status,
+              createdAt: timestampToIso(d.createdAt),
+              updatedAt: timestampToIso(d.updatedAt),
+            };
+          });
+          setCloudBooks(list);
+          setIsLoadingData(false);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'books')
+      )
+    );
+
+    const loansQ = isAdminOrBoot
+      ? query(collection(db, 'loans'), orderBy('createdAt', 'desc'))
+      : query(collection(db, 'loans'), where('memberId', '==', authUser.uid));
+
+    unsubs.push(
+      onSnapshot(
+        loansQ,
+        (snap) => {
+          const list: Loan[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: d.id,
+              loanCode: d.loanCode,
+              bookId: d.bookId,
+              bookTitle: d.bookTitle,
+              bookAuthor: d.bookAuthor,
+              bookIsbn: d.bookIsbn,
+              memberId: d.memberId,
+              memberName: d.memberName,
+              memberCode: d.memberCode,
+              borrowedAt: d.borrowedAt,
+              dueAt: d.dueAt,
+              returnedAt: d.returnedAt ?? '',
+              returnRequestedAt: d.returnRequestedAt ?? '',
+              conditionOnReturn: d.conditionOnReturn ?? 'none',
+              status: d.status,
+              lateDays: d.lateDays ?? 0,
+              fineAmount: d.fineAmount ?? 0,
+              finePaid: Boolean(d.finePaid),
+              validatedBy: d.validatedBy ?? '',
+              createdAt: timestampToIso(d.createdAt),
+              updatedAt: timestampToIso(d.updatedAt),
+            };
+          });
+          setCloudLoans(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'loans')
+      )
+    );
+
+    const reservationsQ = isAdminOrBoot
+      ? query(collection(db, 'reservations'), orderBy('createdAt', 'desc'))
+      : query(collection(db, 'reservations'), where('memberId', '==', authUser.uid));
+
+    unsubs.push(
+      onSnapshot(
+        reservationsQ,
+        (snap) => {
+          const list: Reservation[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: d.id,
+              reservationCode: d.reservationCode,
+              bookId: d.bookId,
+              bookTitle: d.bookTitle,
+              bookAuthor: d.bookAuthor,
+              memberId: d.memberId,
+              memberName: d.memberName,
+              memberCode: d.memberCode,
+              status: d.status,
+              queuePosition: d.queuePosition ?? 1,
+              reservedAt: d.reservedAt,
+              expiresAt: d.expiresAt,
+              createdAt: timestampToIso(d.createdAt),
+              updatedAt: timestampToIso(d.updatedAt),
+            };
+          });
+          setCloudReservations(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'reservations')
+      )
+    );
+
+    const txQ = isAdminOrBoot
+      ? query(collection(db, 'transactions'), orderBy('createdAt', 'desc'))
+      : query(collection(db, 'transactions'), where('memberId', '==', authUser.uid));
+
+    unsubs.push(
+      onSnapshot(
+        txQ,
+        (snap) => {
+          const list: TransactionLog[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: d.id,
+              type: d.type,
+              bookId: d.bookId,
+              bookTitle: d.bookTitle,
+              memberId: d.memberId,
+              memberName: d.memberName,
+              actorId: d.actorId,
+              actorName: d.actorName,
+              amount: d.amount ?? 0,
+              notes: d.notes ?? '',
+              createdAt: timestampToIso(d.createdAt),
+            };
+          });
+          setCloudTransactions(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'transactions')
+      )
+    );
+
+    const notifQ = isAdminOrBoot
+      ? query(collection(db, 'notifications'), orderBy('createdAt', 'desc'))
+      : query(collection(db, 'notifications'), where('memberId', '==', authUser.uid));
+
+    unsubs.push(
+      onSnapshot(
+        notifQ,
+        (snap) => {
+          const list: LibraryNotification[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: d.id,
+              memberId: d.memberId,
+              loanId: d.loanId ?? '',
+              bookTitle: d.bookTitle,
+              type: d.type,
+              title: d.title,
+              message: d.message,
+              read: Boolean(d.read),
+              createdAt: timestampToIso(d.createdAt),
+            };
+          });
+          setCloudNotifications(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'notifications')
+      )
+    );
+
+    if (isAdminOrBoot) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'users'),
+          (snap) => {
+            const list: UserProfile[] = snap.docs.map((docSnap) => {
+              const d = docSnap.data();
+              return {
+                uid: d.uid,
+                displayName: d.displayName,
+                email: d.email,
+                role: d.role,
+                status: d.status,
+                memberCode: d.memberCode,
+                activeLoansCount: d.activeLoansCount ?? 0,
+                totalUnpaidFine: d.totalUnpaidFine ?? 0,
+                createdAt: timestampToIso(d.createdAt),
+                updatedAt: timestampToIso(d.updatedAt),
+              };
+            });
+            setCloudUsers(list);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+        )
+      );
+    }
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [authReady, authUser, cloudProfile]);
+
+  const signInWithGoogle = useCallback(async () => {
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showFeedback('success', 'Berhasil masuk dengan akun Google Anda.');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Gagal masuk dengan Google.';
+      showFeedback('error', `Autentikasi gagal: ${msg}`);
+    }
+  }, [showFeedback]);
+
+  const signOutUser = useCallback(async () => {
+    try {
+      await signOut(auth);
+      setCloudBooks([]);
+      setCloudLoans([]);
+      setCloudReservations([]);
+      setCloudTransactions([]);
+      setCloudNotifications([]);
+      setCloudUsers([]);
+      showFeedback('info', 'Anda telah keluar dari sesi Cloud. Beralih ke Mode Pratinjau Lokal.');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Gagal keluar.';
+      showFeedback('error', msg);
+    }
+  }, [showFeedback]);
+
+  // Active data & persona resolution
+  const books = isCloudMode ? cloudBooks : localState.books;
+  const users = isCloudMode ? (cloudUsers.length > 0 ? cloudUsers : cloudProfile ? [cloudProfile] : []) : localState.users;
+  const loans = isCloudMode ? cloudLoans : localState.loans;
+  const reservations = isCloudMode ? cloudReservations : localState.reservations;
+  const transactions = isCloudMode ? cloudTransactions : localState.transactions;
+  const storedNotifications = isCloudMode ? cloudNotifications : localState.notifications;
+
+  const currentUser = useMemo<UserProfile>(() => {
+    if (isCloudMode && cloudProfile) {
+      return cloudProfile;
+    }
+    const found = localState.users.find((u) => u.role === previewRole);
+    return found || localState.users[0];
+  }, [isCloudMode, cloudProfile, localState.users, previewRole]);
+
+  const memberNotifications = useMemo(() => {
+    const nowIso = new Date().toISOString();
+    const targetMemberId = currentUser.uid;
+    const autoAlerts = generateDueNotifications(loans, targetMemberId, nowIso).map((a) => ({
+      ...a,
+      read: readAutoNotifs.includes(a.id),
+    }));
+    const persisted = storedNotifications.filter((n) => n.memberId === targetMemberId);
+    return [...autoAlerts, ...persisted].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, [currentUser.uid, loans, readAutoNotifs, storedNotifications]);
+
+  const unreadNotificationCount = useMemo(
+    () => memberNotifications.filter((n) => !n.read).length,
+    [memberNotifications]
+  );
+
+  // Actions
+  const seedCatalogToCloud = useCallback(async () => {
+    if (!isCloudMode || !authUser) return;
+    try {
+      const batch = writeBatch(db);
+      const seed = createSeedBooks();
+      for (const book of seed) {
+        const ref = doc(db, 'books', book.id);
+        batch.set(ref, {
+          ...book,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      showFeedback('success', 'Katalog awal Perpustakaan Stoik berhasil dimuat ke Cloud Firestore.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'books');
+    }
+  }, [authUser, isCloudMode, showFeedback]);
+
+  const borrowBook = useCallback(
+    async (bookId: string, durationDays = DEFAULT_LOAN_DAYS): Promise<boolean> => {
+      const book = books.find((b) => b.id === bookId);
+      if (!book) {
+        showFeedback('error', 'Buku tidak ditemukan di katalog.');
+        return false;
+      }
+      if (book.availableCopies < 1 || book.status !== 'available') {
+        showFeedback('error', 'Stok buku sedang habis. Silakan gunakan fitur Pesan Buku.');
+        return false;
+      }
+      if (currentUser.status === 'suspended') {
+        showFeedback('error', 'Akun peminjam sedang ditangguhkan. Hubungi petugas untuk penyelesaian denda.');
+        return false;
+      }
+
+      const alreadyActive = loans.some(
+        (l) => l.bookId === bookId && l.memberId === currentUser.uid && l.status !== 'returned'
+      );
+      if (alreadyActive) {
+        showFeedback('error', 'Anda masih memiliki pinjaman aktif untuk judul ini.');
+        return false;
+      }
+
+      const now = new Date();
+      const due = new Date(now);
+      due.setUTCDate(due.getUTCDate() + durationDays);
+      const nowIso = now.toISOString();
+      const dueIso = due.toISOString();
+      const loanId = makeId('loan');
+      const loanCode = makeCode('LN');
+      const txId = makeId('tx');
+      const nextAvail = book.availableCopies - 1;
+      const nextBookStatus = deriveBookStatus(nextAvail, book.status);
+
+      const newLoan: Loan = {
+        id: loanId,
+        loanCode,
+        bookId: book.id,
+        bookTitle: book.title,
+        bookAuthor: book.author,
+        bookIsbn: book.isbn,
+        memberId: currentUser.uid,
+        memberName: currentUser.displayName,
+        memberCode: currentUser.memberCode,
+        borrowedAt: nowIso,
+        dueAt: dueIso,
+        returnedAt: '',
+        returnRequestedAt: '',
+        conditionOnReturn: 'none',
+        status: 'active',
+        lateDays: 0,
+        fineAmount: 0,
+        finePaid: false,
+        validatedBy: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'borrow',
+        bookId: book.id,
+        bookTitle: book.title,
+        memberId: currentUser.uid,
+        memberName: currentUser.displayName,
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: 0,
+        notes: `Peminjaman online ${durationDays} hari (${loanCode})`,
+        createdAt: nowIso,
+      };
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'loans', loanId), {
+            ...newLoan,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'books', book.id), {
+            availableCopies: nextAvail,
+            status: nextBookStatus,
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'users', currentUser.uid), {
+            activeLoansCount: currentUser.activeLoansCount + 1,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `loans/${loanId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          books: prev.books.map((b) =>
+            b.id === book.id
+              ? { ...b, availableCopies: nextAvail, status: nextBookStatus, updatedAt: nowIso }
+              : b
+          ),
+          users: prev.users.map((u) =>
+            u.uid === currentUser.uid
+              ? { ...u, activeLoansCount: u.activeLoansCount + 1, updatedAt: nowIso }
+              : u
+          ),
+          loans: [newLoan, ...prev.loans],
+          transactions: [newTx, ...prev.transactions],
+        }));
+      }
+
+      showFeedback('success', `Berhasil meminjam "${book.title}" (${loanCode}). Tenggat kembali ${due.toLocaleDateString('id-ID')}.`);
+      return true;
+    },
+    [authUser, books, currentUser, isCloudMode, loans, showFeedback]
+  );
+
+  const reserveBook = useCallback(
+    async (bookId: string): Promise<boolean> => {
+      const book = books.find((b) => b.id === bookId);
+      if (!book) {
+        showFeedback('error', 'Buku tidak ditemukan.');
+        return false;
+      }
+      const existingRes = reservations.some(
+        (r) =>
+          r.bookId === bookId &&
+          r.memberId === currentUser.uid &&
+          (r.status === 'waiting' || r.status === 'ready')
+      );
+      if (existingRes) {
+        showFeedback('error', 'Anda sudah memiliki antrean reservasi aktif untuk buku ini.');
+        return false;
+      }
+
+      const now = new Date();
+      const expires = new Date(now);
+      expires.setUTCDate(expires.getUTCDate() + 7);
+      const nowIso = now.toISOString();
+      const expiresIso = expires.toISOString();
+      const resId = makeId('res');
+      const resCode = makeCode('RS');
+      const txId = makeId('tx');
+      const queuePos =
+        reservations.filter((r) => r.bookId === bookId && (r.status === 'waiting' || r.status === 'ready'))
+          .length + 1;
+
+      const newRes: Reservation = {
+        id: resId,
+        reservationCode: resCode,
+        bookId: book.id,
+        bookTitle: book.title,
+        bookAuthor: book.author,
+        memberId: currentUser.uid,
+        memberName: currentUser.displayName,
+        memberCode: currentUser.memberCode,
+        status: 'waiting',
+        queuePosition: queuePos,
+        reservedAt: nowIso,
+        expiresAt: expiresIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'reserve',
+        bookId: book.id,
+        bookTitle: book.title,
+        memberId: currentUser.uid,
+        memberName: currentUser.displayName,
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: 0,
+        notes: `Reservasi buku antrean #${queuePos} (${resCode})`,
+        createdAt: nowIso,
+      };
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'reservations', resId), {
+            ...newRes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'books', book.id), {
+            reservedCopies: book.reservedCopies + 1,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `reservations/${resId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          books: prev.books.map((b) =>
+            b.id === book.id ? { ...b, reservedCopies: b.reservedCopies + 1, updatedAt: nowIso } : b
+          ),
+          reservations: [newRes, ...prev.reservations],
+          transactions: [newTx, ...prev.transactions],
+        }));
+      }
+
+      showFeedback('success', `Pemesanan "${book.title}" berhasil (${resCode}, antrean #${queuePos}).`);
+      return true;
+    },
+    [authUser, books, currentUser, isCloudMode, reservations, showFeedback]
+  );
+
+  const cancelReservation = useCallback(
+    async (reservationId: string): Promise<boolean> => {
+      const target = reservations.find((r) => r.id === reservationId);
+      if (!target) return false;
+      const book = books.find((b) => b.id === target.bookId);
+      const nowIso = new Date().toISOString();
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'reservations', reservationId), {
+            status: 'cancelled',
+            updatedAt: serverTimestamp(),
+          });
+          if (book && book.reservedCopies > 0) {
+            batch.update(doc(db, 'books', book.id), {
+              reservedCopies: book.reservedCopies - 1,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `reservations/${reservationId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          reservations: prev.reservations.map((r) =>
+            r.id === reservationId ? { ...r, status: 'cancelled', updatedAt: nowIso } : r
+          ),
+          books: prev.books.map((b) =>
+            b.id === target.bookId && b.reservedCopies > 0
+              ? { ...b, reservedCopies: b.reservedCopies - 1, updatedAt: nowIso }
+              : b
+          ),
+        }));
+      }
+      showFeedback('info', `Reservasi "${target.bookTitle}" dibatalkan.`);
+      return true;
+    },
+    [authUser, books, isCloudMode, reservations, showFeedback]
+  );
+
+  const requestReturn = useCallback(
+    async (loanId: string): Promise<boolean> => {
+      const loan = loans.find((l) => l.id === loanId);
+      if (!loan || loan.status === 'returned') return false;
+      const nowIso = new Date().toISOString();
+
+      if (isCloudMode && authUser) {
+        try {
+          await updateDoc(doc(db, 'loans', loanId), {
+            status: 'return_requested',
+            returnRequestedAt: nowIso,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          loans: prev.loans.map((l) =>
+            l.id === loanId
+              ? { ...l, status: 'return_requested', returnRequestedAt: nowIso, updatedAt: nowIso }
+              : l
+          ),
+        }));
+      }
+      showFeedback('success', `Pengajuan pengembalian "${loan.bookTitle}" dikirim ke Meja Staff.`);
+      return true;
+    },
+    [authUser, isCloudMode, loans, showFeedback]
+  );
+
+  const validateReturn = useCallback(
+    async (loanId: string, condition: BookCondition): Promise<boolean> => {
+      const loan = loans.find((l) => l.id === loanId);
+      if (!loan || loan.status === 'returned') {
+        showFeedback('error', 'Pinjaman tidak ditemukan atau sudah divalidasi.');
+        return false;
+      }
+
+      const book = books.find((b) => b.id === loan.bookId);
+      const nowIso = new Date().toISOString();
+      const { lateDays, totalFine } = calculateLateFee(loan.dueAt, nowIso, condition);
+      const finePaid = totalFine === 0;
+      const txId = makeId('tx');
+      const notifId = makeId('notif');
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'return',
+        bookId: loan.bookId,
+        bookTitle: loan.bookTitle,
+        memberId: loan.memberId,
+        memberName: loan.memberName,
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: totalFine,
+        notes:
+          totalFine > 0
+            ? `Validasi pengembalian (${lateDays} hari terlambat, kondisi: ${BOOK_CONDITION_LABELS[condition]}, denda ${formatRupiah(totalFine)})`
+            : `Validasi pengembalian tepat waktu (kondisi: ${BOOK_CONDITION_LABELS[condition]})`,
+        createdAt: nowIso,
+      };
+
+      const newNotif: LibraryNotification = {
+        id: notifId,
+        memberId: loan.memberId,
+        loanId: loan.id,
+        bookTitle: loan.bookTitle,
+        type: 'return_validated',
+        title: 'Pengembalian Divalidasi Staff',
+        message:
+          totalFine > 0
+            ? `Pengembalian "${loan.bookTitle}" divalidasi. Tercatat denda ${formatRupiah(totalFine)}.`
+            : `Terima kasih, pengembalian "${loan.bookTitle}" telah divalidasi oleh ${currentUser.displayName}.`,
+        read: false,
+        createdAt: nowIso,
+      };
+
+      const memberProfile = users.find((u) => u.uid === loan.memberId);
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'loans', loanId), {
+            status: 'returned',
+            returnedAt: nowIso,
+            conditionOnReturn: condition,
+            lateDays,
+            fineAmount: totalFine,
+            finePaid,
+            validatedBy: currentUser.displayName,
+            updatedAt: serverTimestamp(),
+          });
+          if (book) {
+            const nextAvail = Math.min(book.totalCopies, book.availableCopies + 1);
+            batch.update(doc(db, 'books', book.id), {
+              availableCopies: nextAvail,
+              status: deriveBookStatus(nextAvail, book.status),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (memberProfile) {
+            batch.update(doc(db, 'users', memberProfile.uid), {
+              activeLoansCount: Math.max(0, memberProfile.activeLoansCount - 1),
+              totalUnpaidFine: memberProfile.totalUnpaidFine + totalFine,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'notifications', notifId), {
+            ...newNotif,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          loans: prev.loans.map((l) =>
+            l.id === loanId
+              ? {
+                  ...l,
+                  status: 'returned',
+                  returnedAt: nowIso,
+                  conditionOnReturn: condition,
+                  lateDays,
+                  fineAmount: totalFine,
+                  finePaid,
+                  validatedBy: currentUser.displayName,
+                  updatedAt: nowIso,
+                }
+              : l
+          ),
+          books: prev.books.map((b) => {
+            if (b.id !== loan.bookId) return b;
+            const nextAvail = Math.min(b.totalCopies, b.availableCopies + 1);
+            return {
+              ...b,
+              availableCopies: nextAvail,
+              status: deriveBookStatus(nextAvail, b.status),
+              updatedAt: nowIso,
+            };
+          }),
+          users: prev.users.map((u) =>
+            u.uid === loan.memberId
+              ? {
+                  ...u,
+                  activeLoansCount: Math.max(0, u.activeLoansCount - 1),
+                  totalUnpaidFine: u.totalUnpaidFine + totalFine,
+                  updatedAt: nowIso,
+                }
+              : u
+          ),
+          transactions: [newTx, ...prev.transactions],
+          notifications: [newNotif, ...prev.notifications],
+        }));
+      }
+
+      showFeedback(
+        'success',
+        `Pengembalian "${loan.bookTitle}" divalidasi.${totalFine > 0 ? ` Denda tercatat ${formatRupiah(totalFine)}.` : ' Stok buku kembali tersedia.'}`
+      );
+      return true;
+    },
+    [authUser, books, currentUser, isCloudMode, loans, showFeedback, users]
+  );
+
+  const markFinePaid = useCallback(
+    async (loanId: string): Promise<boolean> => {
+      const loan = loans.find((l) => l.id === loanId);
+      if (!loan || loan.finePaid || loan.fineAmount <= 0) return false;
+      const nowIso = new Date().toISOString();
+      const txId = makeId('tx');
+      const memberProfile = users.find((u) => u.uid === loan.memberId);
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'fine_paid',
+        bookId: loan.bookId,
+        bookTitle: loan.bookTitle,
+        memberId: loan.memberId,
+        memberName: loan.memberName,
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: loan.fineAmount,
+        notes: `Pelunasan denda pinjaman ${loan.loanCode}`,
+        createdAt: nowIso,
+      };
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'loans', loanId), {
+            finePaid: true,
+            updatedAt: serverTimestamp(),
+          });
+          if (memberProfile) {
+            batch.update(doc(db, 'users', memberProfile.uid), {
+              totalUnpaidFine: Math.max(0, memberProfile.totalUnpaidFine - loan.fineAmount),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          loans: prev.loans.map((l) =>
+            l.id === loanId ? { ...l, finePaid: true, updatedAt: nowIso } : l
+          ),
+          users: prev.users.map((u) =>
+            u.uid === loan.memberId
+              ? {
+                  ...u,
+                  totalUnpaidFine: Math.max(0, u.totalUnpaidFine - loan.fineAmount),
+                  updatedAt: nowIso,
+                }
+              : u
+          ),
+          transactions: [newTx, ...prev.transactions],
+        }));
+      }
+      showFeedback('success', `Denda sebesar ${formatRupiah(loan.fineAmount)} untuk ${loan.memberName} ditandai lunas.`);
+      return true;
+    },
+    [authUser, currentUser, isCloudMode, loans, showFeedback, users]
+  );
+
+  const addBook = useCallback(
+    async (input: BookFormInput): Promise<boolean> => {
+      const nowIso = new Date().toISOString();
+      const bookId = makeId('book');
+      const txId = makeId('tx');
+      const status = deriveBookStatus(input.availableCopies, 'available');
+
+      const newBook: Book = {
+        id: bookId,
+        title: input.title.trim(),
+        author: input.author.trim(),
+        isbn: input.isbn.trim(),
+        category: input.category.trim(),
+        publisher: input.publisher.trim(),
+        publishYear: input.publishYear,
+        pages: input.pages,
+        shelfCode: input.shelfCode.trim(),
+        synopsis: input.synopsis.trim(),
+        coverUrl: input.coverUrl.trim(),
+        totalCopies: input.totalCopies,
+        availableCopies: input.availableCopies,
+        reservedCopies: 0,
+        status,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'catalog_add',
+        bookId,
+        bookTitle: newBook.title,
+        memberId: '',
+        memberName: '-',
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: 0,
+        notes: `Penambahan katalog baru (${newBook.totalCopies} eksemplar, rak ${newBook.shelfCode})`,
+        createdAt: nowIso,
+      };
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'books', bookId), {
+            ...newBook,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, `books/${bookId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          books: [newBook, ...prev.books],
+          transactions: [newTx, ...prev.transactions],
+        }));
+      }
+      showFeedback('success', `Buku "${newBook.title}" berhasil ditambahkan ke katalog.`);
+      return true;
+    },
+    [authUser, currentUser, isCloudMode, showFeedback]
+  );
+
+  const updateBook = useCallback(
+    async (bookId: string, input: BookFormInput): Promise<boolean> => {
+      const existing = books.find((b) => b.id === bookId);
+      if (!existing) return false;
+      const nowIso = new Date().toISOString();
+      const txId = makeId('tx');
+      const nextStatus = deriveBookStatus(input.availableCopies, existing.status === 'archived' ? 'available' : existing.status);
+
+      const updatedFields = {
+        title: input.title.trim(),
+        author: input.author.trim(),
+        isbn: input.isbn.trim(),
+        category: input.category.trim(),
+        publisher: input.publisher.trim(),
+        publishYear: input.publishYear,
+        pages: input.pages,
+        shelfCode: input.shelfCode.trim(),
+        synopsis: input.synopsis.trim(),
+        coverUrl: input.coverUrl.trim(),
+        totalCopies: input.totalCopies,
+        availableCopies: input.availableCopies,
+        status: nextStatus,
+      };
+
+      const newTx: TransactionLog = {
+        id: txId,
+        type: 'catalog_update',
+        bookId,
+        bookTitle: updatedFields.title,
+        memberId: '',
+        memberName: '-',
+        actorId: currentUser.uid,
+        actorName: currentUser.displayName,
+        amount: 0,
+        notes: `Pembaruan inventaris (${updatedFields.availableCopies}/${updatedFields.totalCopies} tersedia)`,
+        createdAt: nowIso,
+      };
+
+      if (isCloudMode && authUser) {
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'books', bookId), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'transactions', txId), {
+            ...newTx,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `books/${bookId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          books: prev.books.map((b) =>
+            b.id === bookId ? { ...b, ...updatedFields, updatedAt: nowIso } : b
+          ),
+          transactions: [newTx, ...prev.transactions],
+        }));
+      }
+      showFeedback('success', `Data katalog "${updatedFields.title}" berhasil diperbarui.`);
+      return true;
+    },
+    [authUser, books, currentUser, isCloudMode, showFeedback]
+  );
+
+  const archiveBook = useCallback(
+    async (bookId: string): Promise<boolean> => {
+      const existing = books.find((b) => b.id === bookId);
+      if (!existing) return false;
+      const nowIso = new Date().toISOString();
+
+      if (isCloudMode && authUser) {
+        try {
+          await updateDoc(doc(db, 'books', bookId), {
+            status: 'archived',
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `books/${bookId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          books: prev.books.map((b) =>
+            b.id === bookId ? { ...b, status: 'archived', updatedAt: nowIso } : b
+          ),
+        }));
+      }
+      showFeedback('info', `Buku "${existing.title}" diarsipkan dari katalog publik.`);
+      return true;
+    },
+    [authUser, books, isCloudMode, showFeedback]
+  );
+
+  const updateMemberAccount = useCallback(
+    async (uid: string, role: UserRole, status: MemberStatus): Promise<boolean> => {
+      const nowIso = new Date().toISOString();
+      if (isCloudMode && authUser) {
+        try {
+          await updateDoc(doc(db, 'users', uid), {
+            role,
+            status,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          users: prev.users.map((u) =>
+            u.uid === uid ? { ...u, role, status, updatedAt: nowIso } : u
+          ),
+        }));
+      }
+      showFeedback('success', 'Data peran dan status peminjam berhasil diperbarui.');
+      return true;
+    },
+    [authUser, isCloudMode, showFeedback]
+  );
+
+  const markNotificationRead = useCallback(
+    async (notificationId: string) => {
+      if (notificationId.startsWith('auto_')) {
+        setReadAutoNotifs((prev) => (prev.includes(notificationId) ? prev : [...prev, notificationId]));
+        return;
+      }
+      if (isCloudMode && authUser) {
+        try {
+          await updateDoc(doc(db, 'notifications', notificationId), { read: true });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `notifications/${notificationId}`);
+        }
+      } else {
+        setLocalState((prev) => ({
+          ...prev,
+          notifications: prev.notifications.map((n) =>
+            n.id === notificationId ? { ...n, read: true } : n
+          ),
+        }));
+      }
+    },
+    [authUser, isCloudMode]
+  );
+
+  const markAllNotificationsRead = useCallback(async () => {
+    const autoIds = memberNotifications
+      .filter((n) => n.id.startsWith('auto_') && !n.read)
+      .map((n) => n.id);
+    if (autoIds.length > 0) {
+      setReadAutoNotifs((prev) => Array.from(new Set([...prev, ...autoIds])));
+    }
+
+    const persistedUnread = memberNotifications.filter((n) => !n.id.startsWith('auto_') && !n.read);
+    if (persistedUnread.length === 0) return;
+
+    if (isCloudMode && authUser) {
+      try {
+        const batch = writeBatch(db);
+        for (const n of persistedUnread) {
+          batch.update(doc(db, 'notifications', n.id), { read: true });
+        }
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, 'notifications');
+      }
+    } else {
+      setLocalState((prev) => ({
+        ...prev,
+        notifications: prev.notifications.map((n) =>
+          n.memberId === currentUser.uid ? { ...n, read: true } : n
+        ),
+      }));
+    }
+  }, [authUser, currentUser.uid, isCloudMode, memberNotifications]);
+
+  const resetLocalDemo = useCallback(() => {
+    const fresh: LocalSnapshotState = {
+      books: createSeedBooks(),
+      users: createSeedUsers(),
+      loans: createSeedLoans(),
+      reservations: createSeedReservations(),
+      transactions: createSeedTransactions(),
+      notifications: createSeedNotifications(),
+    };
+    setLocalState(fresh);
+    setReadAutoNotifs([]);
+    showFeedback('info', 'Data simulasi lokal dikembalikan ke kondisi awal.');
+  }, [showFeedback]);
+
+  const value: LibraryContextValue = {
+    theme,
+    toggleTheme,
+    activeTab,
+    setActiveTab,
+    authUser,
+    authReady,
+    isCloudMode,
+    isLoadingData,
+    currentUser,
+    previewRole,
+    setPreviewRole,
+    signInWithGoogle,
+    signOutUser,
+    books,
+    users,
+    loans,
+    reservations,
+    transactions,
+    memberNotifications,
+    unreadNotificationCount,
+    feedback,
+    clearFeedback,
+    borrowBook,
+    reserveBook,
+    cancelReservation,
+    requestReturn,
+    validateReturn,
+    markFinePaid,
+    addBook,
+    updateBook,
+    archiveBook,
+    updateMemberAccount,
+    markNotificationRead,
+    markAllNotificationsRead,
+    seedCatalogToCloud,
+    resetLocalDemo,
+  };
+
+  return <LibraryContext.Provider value={value}>{children}</LibraryContext.Provider>;
+}
+
+export function useLibrary(): LibraryContextValue {
+  const ctx = useContext(LibraryContext);
+  if (!ctx) {
+    throw new Error('useLibrary must be used within LibraryProvider');
+  }
+  return ctx;
+}
