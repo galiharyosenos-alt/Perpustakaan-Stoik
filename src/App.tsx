@@ -9,6 +9,8 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LibraryProvider, useLibrary } from './context/LibraryContext';
 import { TopBar } from './components/TopBar';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
+import { LoginPage } from './components/LoginPage';
+import { PersonalizedHomeView } from './components/PersonalizedHomeView';
 import { AuthModal } from './components/AuthModal';
 import { CatalogView } from './components/CatalogView';
 import { MemberPortalView } from './components/MemberPortalView';
@@ -18,7 +20,12 @@ import { canAccessWorkspaceTab } from './utils/libraryRules';
 
 function LibraryShell() {
   const { activeTab, isAuthenticated, currentUser, openAuthModal } = useLibrary();
-  const hasAccess = canAccessWorkspaceTab(isAuthenticated, currentUser?.role ?? null, activeTab);
+
+  if (!isAuthenticated || !currentUser) {
+    return <LoginPage />;
+  }
+
+  const hasAccess = canAccessWorkspaceTab(isAuthenticated, currentUser.role, activeTab);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B1120] dark:text-[#F1F5F9]">
@@ -43,11 +50,12 @@ function LibraryShell() {
               onClick={openAuthModal}
               className="px-5 py-2.5 text-sm font-semibold rounded-lg bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white"
             >
-              Masuk Akun
+              Ganti Akun
             </button>
           </section>
         ) : (
           <>
+            {activeTab === 'home' && <PersonalizedHomeView />}
             {activeTab === 'catalog' && <CatalogView />}
             {activeTab === 'member' && <MemberPortalView />}
             {activeTab === 'staff' && <StaffDashboardView />}

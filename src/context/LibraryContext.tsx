@@ -1,30 +1,4 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import {
-  auth,
-  BOOTSTRAPPED_ADMIN_EMAIL,
-  buildFirestoreErrorInfo,
-  db,
-  googleProvider,
-  handleFirestoreError,
-  mapFirebaseAuthError,
-  OperationType,
-} from '../firebase';
 import {
   createSeedBooks,
   createSeedLoans,
@@ -84,16 +58,6 @@ function makeId(prefix: string): string {
 function makeCode(prefix: string): string {
   const num = Math.floor(100000 + Math.random() * 900000);
   return `${prefix}-${num}`;
-}
-
-function timestampToIso(val: unknown): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
-  }
-  if (typeof val === 'string') {
-    return val;
-  }
-  return new Date().toISOString();
 }
 
 function loadLocalSnapshot(): LocalSnapshotState {
@@ -156,11 +120,6 @@ export interface ActionFeedback {
   message: string;
 }
 
-export interface AuthDiagnostic {
-  message: string;
-  canOpenNewTab: boolean;
-}
-
 interface LibraryContextValue {
   theme: ThemeMode;
   toggleTheme: () => void;
@@ -169,22 +128,22 @@ interface LibraryContextValue {
   authModalOpen: boolean;
   openAuthModal: () => void;
   closeAuthModal: () => void;
-  authDiagnostic: AuthDiagnostic | null;
-  clearAuthDiagnostic: () => void;
-  authUser: User | null;
-  authReady: boolean;
-  isCloudMode: boolean;
   isAuthenticated: boolean;
   isLoadingData: boolean;
   currentUser: UserProfile | null;
-  signInWithGoogle: () => Promise<boolean>;
   signInWithCredentials: (email: string, password: string) => { ok: boolean; error?: string };
   registerMemberAccount: (
     displayName: string,
     email: string,
     password: string
   ) => { ok: boolean; error?: string };
-  signOutUser: () => Promise<void>;
+  createAccountByAdmin: (
+    displayName: string,
+    email: string,
+    password: string,
+    role: UserRole
+  ) => { ok: boolean; error?: string };
+  signOutUser: () => void;
   books: Book[];
   users: UserProfile[];
   loans: Loan[];
@@ -208,7 +167,6 @@ interface LibraryContextValue {
   updateMemberAccount: (uid: string, role: UserRole, status: MemberStatus) => Promise<boolean>;
   markNotificationRead: (notificationId: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
-  seedCatalogToCloud: () => Promise<void>;
   resetLocalDemo: () => void;
 }
 
@@ -227,52 +185,32 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     return 'light';
   });
 
-  const [activeTab, setActiveTabState] = useState<WorkspaceTab>('catalog');
+  const [activeTab, setActiveTabState] = useState<WorkspaceTab>('home');
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authDiagnostic, setAuthDiagnostic] = useState<AuthDiagnostic | null>(null);
-
-  const [authUser, setAuthUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [cloudProfile, setCloudProfile] = useState<UserProfile | null>(null);
 
   const [localState, setLocalState] = useState<LocalSnapshotState>(() => loadLocalSnapshot());
   const [localPasswords, setLocalPasswords] = useState<Record<string, string>>(() =>
     loadLocalPasswords()
   );
   const [activeLocalUid, setActiveLocalUid] = useState<string | null>(() => loadActiveAccountUid());
-
-  const [cloudBooks, setCloudBooks] = useState<Book[]>([]);
-  const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
-  const [cloudLoans, setCloudLoans] = useState<Loan[]>([]);
-  const [cloudReservations, setCloudReservations] = useState<Reservation[]>([]);
-  const [cloudTransactions, setCloudTransactions] = useState<TransactionLog[]>([]);
-  const [cloudNotifications, setCloudNotifications] = useState<LibraryNotification[]>([]);
-  const [isLoadingData, setIsLoadingData] = useState(false);
-
   const [readAutoNotifs, setReadAutoNotifs] = useState<string[]>(() => loadReadAutoNotifs());
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
-  const isCloudMode = Boolean(authUser && cloudProfile);
-
   const currentUser = useMemo<UserProfile | null>(() => {
-    if (isCloudMode && cloudProfile) {
-      return cloudProfile;
-    }
     if (!activeLocalUid) {
       return null;
     }
     return localState.users.find((u) => u.uid === activeLocalUid) || null;
-  }, [activeLocalUid, cloudProfile, isCloudMode, localState.users]);
+  }, [activeLocalUid, localState.users]);
 
   const isAuthenticated = Boolean(currentUser);
 
   const setActiveTab = useCallback(
     (tab: WorkspaceTab) => {
       if (!canAccessWorkspaceTab(isAuthenticated, currentUser?.role ?? null, tab)) {
-        setAuthModalOpen(true);
         setFeedback({
-          type: 'info',
-          message: 'Silakan masuk dengan akun yang sesuai untuk mengakses halaman ini.',
+          type: 'error',
+          message: 'Akses ditolak. Halaman ini tidak tersedia untuk peran akun Anda.',
         });
         return;
       }
@@ -281,10 +219,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     [currentUser?.role, isAuthenticated]
   );
 
-  // Enforce role access if activeTab becomes restricted after sign-out or account switch
+  // Enforce role access if activeTab becomes restricted after account switch
   useEffect(() => {
-    if (!canAccessWorkspaceTab(isAuthenticated, currentUser?.role ?? null, activeTab)) {
-      setActiveTabState('catalog');
+    if (isAuthenticated && !canAccessWorkspaceTab(isAuthenticated, currentUser?.role ?? null, activeTab)) {
+      setActiveTabState('home');
     }
   }, [activeTab, currentUser?.role, isAuthenticated]);
 
@@ -351,347 +289,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const openAuthModal = useCallback(() => {
-    setAuthDiagnostic(null);
     setAuthModalOpen(true);
   }, []);
 
   const closeAuthModal = useCallback(() => {
     setAuthModalOpen(false);
   }, []);
-
-  const clearAuthDiagnostic = useCallback(() => {
-    setAuthDiagnostic(null);
-  }, []);
-
-  // Firebase Auth listener
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setAuthUser(user);
-      if (!user) {
-        setCloudProfile(null);
-        setAuthReady(true);
-        return;
-      }
-
-      try {
-        const userRef = doc(db, 'users', user.uid);
-        const snap = await getDoc(userRef);
-        const isBootAdmin =
-          user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
-          user.emailVerified;
-
-        if (!snap.exists()) {
-          const newProfile = {
-            uid: user.uid,
-            displayName: (user.displayName || user.email?.split('@')[0] || 'Anggota Stoik').slice(0, 120),
-            email: (user.email || '').slice(0, 180),
-            role: (isBootAdmin ? 'admin' : 'member') as UserRole,
-            status: 'active' as MemberStatus,
-            memberCode: makeCode(isBootAdmin ? 'ADM' : 'MBR'),
-            activeLoansCount: 0,
-            totalUnpaidFine: 0,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          await setDoc(userRef, newProfile);
-          const nowIso = new Date().toISOString();
-          setCloudProfile({
-            ...newProfile,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          });
-        } else {
-          const d = snap.data();
-          setCloudProfile({
-            uid: d.uid,
-            displayName: d.displayName,
-            email: d.email,
-            role: isBootAdmin ? 'admin' : d.role,
-            status: d.status,
-            memberCode: d.memberCode,
-            activeLoansCount: d.activeLoansCount ?? 0,
-            totalUnpaidFine: d.totalUnpaidFine ?? 0,
-            createdAt: timestampToIso(d.createdAt),
-            updatedAt: timestampToIso(d.updatedAt),
-          });
-        }
-        setAuthModalOpen(false);
-        setAuthDiagnostic(null);
-      } catch (err) {
-        const info = buildFirestoreErrorInfo(err, OperationType.GET, `users/${user.uid}`);
-        console.error('Firestore profile sync error:', JSON.stringify(info));
-        setAuthDiagnostic({
-          message:
-            'Akun Google terhubung, tetapi sinkronisasi profil Firestore ditolak atau gagal. Pastikan aturan Firestore telah dideploy dan email Anda terverifikasi.',
-          canOpenNewTab: false,
-        });
-      } finally {
-        setAuthReady(true);
-      }
-    });
-
-    return () => unsub();
-  }, []);
-
-  // Firestore real-time listeners (strictly after auth is ready & user is authenticated)
-  useEffect(() => {
-    if (!authReady || !authUser || !cloudProfile) {
-      return;
-    }
-
-    setIsLoadingData(true);
-    const isBootAdmin =
-      authUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
-      authUser.emailVerified;
-
-    const unsubs: Array<() => void> = [];
-
-    const booksQ = isBootAdmin
-      ? query(collection(db, 'books'), orderBy('title', 'asc'))
-      : query(collection(db, 'books'), where('status', '!=', 'archived'));
-
-    unsubs.push(
-      onSnapshot(
-        booksQ,
-        (snap) => {
-          const list: Book[] = snap.docs.map((docSnap) => {
-            const d = docSnap.data();
-            const title = String(d.title || 'Tanpa Judul');
-            const author = String(d.author || 'Anonim');
-            const category = String(d.category || 'Filsafat Stoik');
-            return {
-              id: d.id,
-              slug: d.slug || slugifyBook(title, author),
-              title,
-              author,
-              isbn: String(d.isbn || '-'),
-              callNumber: String(d.callNumber || '188 STO'),
-              category,
-              keywords:
-                Array.isArray(d.keywords) && d.keywords.length > 0
-                  ? d.keywords.map(String)
-                  : [category.toLowerCase()],
-              publisher: String(d.publisher || 'Pustaka Stoik'),
-              publishYear: Number(d.publishYear || 2024),
-              pages: Number(d.pages || 200),
-              language: String(d.language || 'Indonesia'),
-              edition: String(d.edition || 'Cetakan 1'),
-              shelfCode: String(d.shelfCode || 'A-01'),
-              synopsis: String(d.synopsis || ''),
-              coverUrl: String(d.coverUrl || ''),
-              totalCopies: Number(d.totalCopies ?? 0),
-              availableCopies: Number(d.availableCopies ?? 0),
-              reservedCopies: Number(d.reservedCopies ?? 0),
-              status: d.status || 'available',
-              createdAt: timestampToIso(d.createdAt),
-              updatedAt: timestampToIso(d.updatedAt),
-            };
-          });
-          setCloudBooks(list);
-          setIsLoadingData(false);
-        },
-        (err) => {
-          setIsLoadingData(false);
-          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'books');
-          console.error('Firestore books listener error:', JSON.stringify(info));
-          showFeedback('error', 'Gagal memuat katalog Cloud Firestore.');
-        }
-      )
-    );
-
-    const loansQ = isBootAdmin
-      ? query(collection(db, 'loans'), orderBy('createdAt', 'desc'))
-      : query(collection(db, 'loans'), where('memberId', '==', authUser.uid));
-
-    unsubs.push(
-      onSnapshot(
-        loansQ,
-        (snap) => {
-          const list: Loan[] = snap.docs.map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              id: d.id,
-              loanCode: d.loanCode,
-              bookId: d.bookId,
-              bookTitle: d.bookTitle,
-              bookAuthor: d.bookAuthor,
-              bookIsbn: d.bookIsbn,
-              memberId: d.memberId,
-              memberName: d.memberName,
-              memberCode: d.memberCode,
-              borrowedAt: d.borrowedAt,
-              dueAt: d.dueAt,
-              returnedAt: d.returnedAt ?? '',
-              returnRequestedAt: d.returnRequestedAt ?? '',
-              conditionOnReturn: d.conditionOnReturn ?? 'none',
-              status: d.status,
-              lateDays: d.lateDays ?? 0,
-              fineAmount: d.fineAmount ?? 0,
-              finePaid: Boolean(d.finePaid),
-              validatedBy: d.validatedBy ?? '',
-              createdAt: timestampToIso(d.createdAt),
-              updatedAt: timestampToIso(d.updatedAt),
-            };
-          });
-          setCloudLoans(list);
-        },
-        (err) => {
-          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'loans');
-          console.error('Firestore loans listener error:', JSON.stringify(info));
-        }
-      )
-    );
-
-    const reservationsQ = isBootAdmin
-      ? query(collection(db, 'reservations'), orderBy('createdAt', 'desc'))
-      : query(collection(db, 'reservations'), where('memberId', '==', authUser.uid));
-
-    unsubs.push(
-      onSnapshot(
-        reservationsQ,
-        (snap) => {
-          const list: Reservation[] = snap.docs.map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              id: d.id,
-              reservationCode: d.reservationCode,
-              bookId: d.bookId,
-              bookTitle: d.bookTitle,
-              bookAuthor: d.bookAuthor,
-              memberId: d.memberId,
-              memberName: d.memberName,
-              memberCode: d.memberCode,
-              status: d.status,
-              queuePosition: d.queuePosition ?? 1,
-              reservedAt: d.reservedAt,
-              expiresAt: d.expiresAt,
-              createdAt: timestampToIso(d.createdAt),
-              updatedAt: timestampToIso(d.updatedAt),
-            };
-          });
-          setCloudReservations(list);
-        },
-        (err) => {
-          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'reservations');
-          console.error('Firestore reservations listener error:', JSON.stringify(info));
-        }
-      )
-    );
-
-    const txQ = isBootAdmin
-      ? query(collection(db, 'transactions'), orderBy('createdAt', 'desc'))
-      : query(collection(db, 'transactions'), where('memberId', '==', authUser.uid));
-
-    unsubs.push(
-      onSnapshot(
-        txQ,
-        (snap) => {
-          const list: TransactionLog[] = snap.docs.map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              id: d.id,
-              type: d.type,
-              bookId: d.bookId,
-              bookTitle: d.bookTitle,
-              memberId: d.memberId,
-              memberName: d.memberName,
-              actorId: d.actorId,
-              actorName: d.actorName,
-              amount: d.amount ?? 0,
-              notes: d.notes ?? '',
-              createdAt: timestampToIso(d.createdAt),
-            };
-          });
-          setCloudTransactions(list);
-        },
-        (err) => {
-          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'transactions');
-          console.error('Firestore transactions listener error:', JSON.stringify(info));
-        }
-      )
-    );
-
-    const notifQ = isBootAdmin
-      ? query(collection(db, 'notifications'), orderBy('createdAt', 'desc'))
-      : query(collection(db, 'notifications'), where('memberId', '==', authUser.uid));
-
-    unsubs.push(
-      onSnapshot(
-        notifQ,
-        (snap) => {
-          const list: LibraryNotification[] = snap.docs.map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              id: d.id,
-              memberId: d.memberId,
-              loanId: d.loanId ?? '',
-              bookTitle: d.bookTitle,
-              type: d.type,
-              title: d.title,
-              message: d.message,
-              read: Boolean(d.read),
-              createdAt: timestampToIso(d.createdAt),
-            };
-          });
-          setCloudNotifications(list);
-        },
-        (err) => {
-          const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'notifications');
-          console.error('Firestore notifications listener error:', JSON.stringify(info));
-        }
-      )
-    );
-
-    if (isBootAdmin) {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'users'),
-          (snap) => {
-            const list: UserProfile[] = snap.docs.map((docSnap) => {
-              const d = docSnap.data();
-              return {
-                uid: d.uid,
-                displayName: d.displayName,
-                email: d.email,
-                role: d.role,
-                status: d.status,
-                memberCode: d.memberCode,
-                activeLoansCount: d.activeLoansCount ?? 0,
-                totalUnpaidFine: d.totalUnpaidFine ?? 0,
-                createdAt: timestampToIso(d.createdAt),
-                updatedAt: timestampToIso(d.updatedAt),
-              };
-            });
-            setCloudUsers(list);
-          },
-          (err) => {
-            const info = buildFirestoreErrorInfo(err, OperationType.LIST, 'users');
-            console.error('Firestore users listener error:', JSON.stringify(info));
-          }
-        )
-      );
-    }
-
-    return () => {
-      unsubs.forEach((u) => u());
-    };
-  }, [authReady, authUser, cloudProfile, showFeedback]);
-
-  const signInWithGoogle = useCallback(async (): Promise<boolean> => {
-    setAuthDiagnostic(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-      setActiveLocalUid(null);
-      setAuthModalOpen(false);
-      showFeedback('success', 'Berhasil masuk dengan akun Google Anda.');
-      return true;
-    } catch (error) {
-      const mapped = mapFirebaseAuthError(error);
-      setAuthDiagnostic(mapped);
-      showFeedback('error', mapped.message);
-      return false;
-    }
-  }, [showFeedback]);
 
   const signInWithCredentials = useCallback(
     (email: string, password: string): { ok: boolean; error?: string } => {
@@ -711,20 +314,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       }
 
       setActiveLocalUid(matchedUser.uid);
-      setAuthDiagnostic(null);
       setAuthModalOpen(false);
-
-      if (matchedUser.role === 'admin') {
-        setActiveTabState('admin');
-      } else if (matchedUser.role === 'staff') {
-        setActiveTabState('staff');
-      } else {
-        setActiveTabState('member');
-      }
+      setActiveTabState('home');
 
       showFeedback(
         'success',
-        `Selamat datang, ${matchedUser.displayName} (Akses ${matchedUser.role.toUpperCase()}).`
+        `Selamat datang, ${matchedUser.displayName}. Anda masuk ke Beranda ${matchedUser.role.toUpperCase()}.`
       );
       return { ok: true };
     },
@@ -775,46 +370,87 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       }));
       setActiveLocalUid(newProfile.uid);
       setAuthModalOpen(false);
-      setActiveTabState('member');
-      showFeedback('success', `Akun Member ${newProfile.displayName} (${newProfile.memberCode}) berhasil dibuat.`);
+      setActiveTabState('home');
+      showFeedback(
+        'success',
+        `Akun Member ${newProfile.displayName} (${newProfile.memberCode}) berhasil dibuat.`
+      );
       return { ok: true };
     },
     [localState.users, showFeedback]
   );
 
-  const signOutUser = useCallback(async () => {
-    try {
-      if (authUser) {
-        await signOut(auth);
+  const createAccountByAdmin = useCallback(
+    (
+      displayName: string,
+      email: string,
+      password: string,
+      role: UserRole
+    ): { ok: boolean; error?: string } => {
+      if (!currentUser || currentUser.role !== 'admin') {
+        return { ok: false, error: 'Hanya Admin yang dapat membuat akun lintas peran.' };
       }
-      setCloudBooks([]);
-      setCloudLoans([]);
-      setCloudReservations([]);
-      setCloudTransactions([]);
-      setCloudNotifications([]);
-      setCloudUsers([]);
-      setActiveLocalUid(null);
-      setActiveTabState('catalog');
-      showFeedback('info', 'Anda telah keluar. Saat ini Anda berada dalam mode Pengunjung OPAC.');
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Gagal keluar.';
-      showFeedback('error', msg);
-    }
-  }, [authUser, showFeedback]);
 
-  // Active data resolution
-  const books = isCloudMode ? cloudBooks : localState.books;
-  const users = isCloudMode
-    ? cloudUsers.length > 0
-      ? cloudUsers
-      : cloudProfile
-        ? [cloudProfile]
-        : []
-    : localState.users;
-  const loans = isCloudMode ? cloudLoans : localState.loans;
-  const reservations = isCloudMode ? cloudReservations : localState.reservations;
-  const transactions = isCloudMode ? cloudTransactions : localState.transactions;
-  const storedNotifications = isCloudMode ? cloudNotifications : localState.notifications;
+      const cleanName = displayName.trim();
+      const cleanEmail = email.trim().toLowerCase();
+      if (cleanName.length < 2) {
+        return { ok: false, error: 'Nama lengkap minimal 2 karakter.' };
+      }
+      if (!cleanEmail.includes('@') || cleanEmail.length < 5) {
+        return { ok: false, error: 'Alamat email tidak valid.' };
+      }
+      if (password.length < 6) {
+        return { ok: false, error: 'Kata sandi minimal 6 karakter.' };
+      }
+      if (localState.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
+        return { ok: false, error: 'Email tersebut sudah terdaftar.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const codePrefix = role === 'admin' ? 'ADM' : role === 'staff' ? 'STF' : 'MBR';
+      const newProfile: UserProfile = {
+        uid: makeId(`acc_${role}`),
+        displayName: cleanName.slice(0, 120),
+        email: cleanEmail.slice(0, 180),
+        role,
+        status: 'active',
+        memberCode: makeCode(codePrefix),
+        activeLoansCount: 0,
+        totalUnpaidFine: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setLocalState((prev) => ({
+        ...prev,
+        users: [...prev.users, newProfile],
+      }));
+      setLocalPasswords((prev) => ({
+        ...prev,
+        [cleanEmail]: password,
+      }));
+      showFeedback(
+        'success',
+        `Akun ${role.toUpperCase()} untuk ${newProfile.displayName} (${newProfile.memberCode}) berhasil dibuat.`
+      );
+      return { ok: true };
+    },
+    [currentUser, localState.users, showFeedback]
+  );
+
+  const signOutUser = useCallback(() => {
+    setActiveLocalUid(null);
+    setAuthModalOpen(false);
+    setActiveTabState('home');
+    showFeedback('info', 'Anda telah keluar dari akun. Silakan masuk kembali untuk melanjutkan.');
+  }, [showFeedback]);
+
+  const books = localState.books;
+  const users = localState.users;
+  const loans = localState.loans;
+  const reservations = localState.reservations;
+  const transactions = localState.transactions;
+  const storedNotifications = localState.notifications;
 
   const memberNotifications = useMemo(() => {
     if (!currentUser) return [];
@@ -833,31 +469,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     [memberNotifications]
   );
 
-  const seedCatalogToCloud = useCallback(async () => {
-    if (!isCloudMode || !authUser) return;
-    try {
-      const batch = writeBatch(db);
-      const seed = createSeedBooks();
-      for (const book of seed) {
-        const ref = doc(db, 'books', book.id);
-        batch.set(ref, {
-          ...book,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
-      showFeedback('success', 'Katalog awal Perpustakaan Stoik berhasil dimuat ke Cloud Firestore.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'books');
-    }
-  }, [authUser, isCloudMode, showFeedback]);
-
   const borrowBook = useCallback(
     async (bookId: string, durationDays = DEFAULT_LOAN_DAYS): Promise<boolean> => {
       if (!currentUser) {
         setAuthModalOpen(true);
-        showFeedback('info', 'Silakan masuk ke akun Anda terlebih dahulu untuk meminjam buku.');
         return false;
       }
 
@@ -932,48 +547,21 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.set(doc(db, 'loans', loanId), {
-            ...newLoan,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          batch.update(doc(db, 'books', book.id), {
-            availableCopies: nextAvail,
-            status: nextBookStatus,
-            updatedAt: serverTimestamp(),
-          });
-          batch.update(doc(db, 'users', currentUser.uid), {
-            activeLoansCount: currentUser.activeLoansCount + 1,
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `loans/${loanId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          books: prev.books.map((b) =>
-            b.id === book.id
-              ? { ...b, availableCopies: nextAvail, status: nextBookStatus, updatedAt: nowIso }
-              : b
-          ),
-          users: prev.users.map((u) =>
-            u.uid === currentUser.uid
-              ? { ...u, activeLoansCount: u.activeLoansCount + 1, updatedAt: nowIso }
-              : u
-          ),
-          loans: [newLoan, ...prev.loans],
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        books: prev.books.map((b) =>
+          b.id === book.id
+            ? { ...b, availableCopies: nextAvail, status: nextBookStatus, updatedAt: nowIso }
+            : b
+        ),
+        users: prev.users.map((u) =>
+          u.uid === currentUser.uid
+            ? { ...u, activeLoansCount: u.activeLoansCount + 1, updatedAt: nowIso }
+            : u
+        ),
+        loans: [newLoan, ...prev.loans],
+        transactions: [newTx, ...prev.transactions],
+      }));
 
       showFeedback(
         'success',
@@ -981,14 +569,13 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       );
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, loans, showFeedback]
+    [books, currentUser, loans, showFeedback]
   );
 
   const reserveBook = useCallback(
     async (bookId: string): Promise<boolean> => {
       if (!currentUser) {
         setAuthModalOpen(true);
-        showFeedback('info', 'Silakan masuk ke akun Anda terlebih dahulu untuk memesan buku.');
         return false;
       }
 
@@ -1051,41 +638,19 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.set(doc(db, 'reservations', resId), {
-            ...newRes,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          batch.update(doc(db, 'books', book.id), {
-            reservedCopies: book.reservedCopies + 1,
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `reservations/${resId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          books: prev.books.map((b) =>
-            b.id === book.id ? { ...b, reservedCopies: b.reservedCopies + 1, updatedAt: nowIso } : b
-          ),
-          reservations: [newRes, ...prev.reservations],
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        books: prev.books.map((b) =>
+          b.id === book.id ? { ...b, reservedCopies: b.reservedCopies + 1, updatedAt: nowIso } : b
+        ),
+        reservations: [newRes, ...prev.reservations],
+        transactions: [newTx, ...prev.transactions],
+      }));
 
       showFeedback('success', `Pemesanan "${book.title}" berhasil (${resCode}, antrean #${queuePos}).`);
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, reservations, showFeedback]
+    [books, currentUser, reservations, showFeedback]
   );
 
   const cancelReservation = useCallback(
@@ -1093,43 +658,23 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       if (!currentUser) return false;
       const target = reservations.find((r) => r.id === reservationId);
       if (!target) return false;
-      const book = books.find((b) => b.id === target.bookId);
       const nowIso = new Date().toISOString();
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.update(doc(db, 'reservations', reservationId), {
-            status: 'cancelled',
-            updatedAt: serverTimestamp(),
-          });
-          if (book && book.reservedCopies > 0) {
-            batch.update(doc(db, 'books', book.id), {
-              reservedCopies: book.reservedCopies - 1,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `reservations/${reservationId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          reservations: prev.reservations.map((r) =>
-            r.id === reservationId ? { ...r, status: 'cancelled', updatedAt: nowIso } : r
-          ),
-          books: prev.books.map((b) =>
-            b.id === target.bookId && b.reservedCopies > 0
-              ? { ...b, reservedCopies: b.reservedCopies - 1, updatedAt: nowIso }
-              : b
-          ),
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        reservations: prev.reservations.map((r) =>
+          r.id === reservationId ? { ...r, status: 'cancelled', updatedAt: nowIso } : r
+        ),
+        books: prev.books.map((b) =>
+          b.id === target.bookId && b.reservedCopies > 0
+            ? { ...b, reservedCopies: b.reservedCopies - 1, updatedAt: nowIso }
+            : b
+        ),
+      }));
       showFeedback('info', `Reservasi "${target.bookTitle}" dibatalkan.`);
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, reservations, showFeedback]
+    [currentUser, reservations, showFeedback]
   );
 
   const requestReturn = useCallback(
@@ -1139,30 +684,18 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       if (!loan || loan.status === 'returned') return false;
       const nowIso = new Date().toISOString();
 
-      if (isCloudMode && authUser) {
-        try {
-          await updateDoc(doc(db, 'loans', loanId), {
-            status: 'return_requested',
-            returnRequestedAt: nowIso,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          loans: prev.loans.map((l) =>
-            l.id === loanId
-              ? { ...l, status: 'return_requested', returnRequestedAt: nowIso, updatedAt: nowIso }
-              : l
-          ),
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        loans: prev.loans.map((l) =>
+          l.id === loanId
+            ? { ...l, status: 'return_requested', returnRequestedAt: nowIso, updatedAt: nowIso }
+            : l
+        ),
+      }));
       showFeedback('success', `Pengajuan pengembalian "${loan.bookTitle}" dikirim ke Meja Staff.`);
       return true;
     },
-    [authUser, currentUser, isCloudMode, loans, showFeedback]
+    [currentUser, loans, showFeedback]
   );
 
   const validateReturn = useCallback(
@@ -1178,7 +711,6 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
 
-      const book = books.find((b) => b.id === loan.bookId);
       const nowIso = new Date().toISOString();
       const { lateDays, totalFine } = calculateLateFee(loan.dueAt, nowIso, condition);
       const finePaid = totalFine === 0;
@@ -1217,90 +749,46 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      const memberProfile = users.find((u) => u.uid === loan.memberId);
-
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.update(doc(db, 'loans', loanId), {
-            status: 'returned',
-            returnedAt: nowIso,
-            conditionOnReturn: condition,
-            lateDays,
-            fineAmount: totalFine,
-            finePaid,
-            validatedBy: currentUser.displayName,
-            updatedAt: serverTimestamp(),
-          });
-          if (book) {
-            const nextAvail = Math.min(book.totalCopies, book.availableCopies + 1);
-            batch.update(doc(db, 'books', book.id), {
-              availableCopies: nextAvail,
-              status: deriveBookStatus(nextAvail, book.status),
-              updatedAt: serverTimestamp(),
-            });
-          }
-          if (memberProfile) {
-            batch.update(doc(db, 'users', memberProfile.uid), {
-              activeLoansCount: Math.max(0, memberProfile.activeLoansCount - 1),
-              totalUnpaidFine: memberProfile.totalUnpaidFine + totalFine,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'notifications', notifId), {
-            ...newNotif,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          loans: prev.loans.map((l) =>
-            l.id === loanId
-              ? {
-                  ...l,
-                  status: 'returned',
-                  returnedAt: nowIso,
-                  conditionOnReturn: condition,
-                  lateDays,
-                  fineAmount: totalFine,
-                  finePaid,
-                  validatedBy: currentUser.displayName,
-                  updatedAt: nowIso,
-                }
-              : l
-          ),
-          books: prev.books.map((b) => {
-            if (b.id !== loan.bookId) return b;
-            const nextAvail = Math.min(b.totalCopies, b.availableCopies + 1);
-            return {
-              ...b,
-              availableCopies: nextAvail,
-              status: deriveBookStatus(nextAvail, b.status),
-              updatedAt: nowIso,
-            };
-          }),
-          users: prev.users.map((u) =>
-            u.uid === loan.memberId
-              ? {
-                  ...u,
-                  activeLoansCount: Math.max(0, u.activeLoansCount - 1),
-                  totalUnpaidFine: u.totalUnpaidFine + totalFine,
-                  updatedAt: nowIso,
-                }
-              : u
-          ),
-          transactions: [newTx, ...prev.transactions],
-          notifications: [newNotif, ...prev.notifications],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        loans: prev.loans.map((l) =>
+          l.id === loanId
+            ? {
+                ...l,
+                status: 'returned',
+                returnedAt: nowIso,
+                conditionOnReturn: condition,
+                lateDays,
+                fineAmount: totalFine,
+                finePaid,
+                validatedBy: currentUser.displayName,
+                updatedAt: nowIso,
+              }
+            : l
+        ),
+        books: prev.books.map((b) => {
+          if (b.id !== loan.bookId) return b;
+          const nextAvail = Math.min(b.totalCopies, b.availableCopies + 1);
+          return {
+            ...b,
+            availableCopies: nextAvail,
+            status: deriveBookStatus(nextAvail, b.status),
+            updatedAt: nowIso,
+          };
+        }),
+        users: prev.users.map((u) =>
+          u.uid === loan.memberId
+            ? {
+                ...u,
+                activeLoansCount: Math.max(0, u.activeLoansCount - 1),
+                totalUnpaidFine: u.totalUnpaidFine + totalFine,
+                updatedAt: nowIso,
+              }
+            : u
+        ),
+        transactions: [newTx, ...prev.transactions],
+        notifications: [newNotif, ...prev.notifications],
+      }));
 
       showFeedback(
         'success',
@@ -1308,7 +796,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       );
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, loans, showFeedback, users]
+    [currentUser, loans, showFeedback]
   );
 
   const markFinePaid = useCallback(
@@ -1322,7 +810,6 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       if (!loan || loan.finePaid || loan.fineAmount <= 0) return false;
       const nowIso = new Date().toISOString();
       const txId = makeId('tx');
-      const memberProfile = users.find((u) => u.uid === loan.memberId);
 
       const newTx: TransactionLog = {
         id: txId,
@@ -1338,52 +825,30 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.update(doc(db, 'loans', loanId), {
-            finePaid: true,
-            updatedAt: serverTimestamp(),
-          });
-          if (memberProfile) {
-            batch.update(doc(db, 'users', memberProfile.uid), {
-              totalUnpaidFine: Math.max(0, memberProfile.totalUnpaidFine - loan.fineAmount),
-              updatedAt: serverTimestamp(),
-            });
-          }
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          loans: prev.loans.map((l) =>
-            l.id === loanId ? { ...l, finePaid: true, updatedAt: nowIso } : l
-          ),
-          users: prev.users.map((u) =>
-            u.uid === loan.memberId
-              ? {
-                  ...u,
-                  totalUnpaidFine: Math.max(0, u.totalUnpaidFine - loan.fineAmount),
-                  updatedAt: nowIso,
-                }
-              : u
-          ),
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        loans: prev.loans.map((l) =>
+          l.id === loanId ? { ...l, finePaid: true, updatedAt: nowIso } : l
+        ),
+        users: prev.users.map((u) =>
+          u.uid === loan.memberId
+            ? {
+                ...u,
+                totalUnpaidFine: Math.max(0, u.totalUnpaidFine - loan.fineAmount),
+                updatedAt: nowIso,
+              }
+            : u
+        ),
+        transactions: [newTx, ...prev.transactions],
+      }));
+
       showFeedback(
         'success',
         `Denda sebesar ${formatRupiah(loan.fineAmount)} untuk ${loan.memberName} ditandai lunas.`
       );
       return true;
     },
-    [authUser, currentUser, isCloudMode, loans, showFeedback, users]
+    [currentUser, loans, showFeedback]
   );
 
   const addBook = useCallback(
@@ -1440,33 +905,15 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.set(doc(db, 'books', bookId), {
-            ...newBook,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `books/${bookId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          books: [newBook, ...prev.books],
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        books: [newBook, ...prev.books],
+        transactions: [newTx, ...prev.transactions],
+      }));
       showFeedback('success', `Buku "${newBook.title}" berhasil ditambahkan ke katalog OPAC.`);
       return true;
     },
-    [authUser, currentUser, isCloudMode, showFeedback]
+    [currentUser, showFeedback]
   );
 
   const updateBook = useCallback(
@@ -1519,38 +966,21 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         actorId: currentUser.uid,
         actorName: currentUser.displayName,
         amount: 0,
-        notes: `Pembaruan inventaris (${updatedFields.availableCopies}/${updatedFields.totalCopies} tersedia)`,
+        notes: `Pembaruan koleksi/gambar/deskripsi (${updatedFields.availableCopies}/${updatedFields.totalCopies} tersedia)`,
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.update(doc(db, 'books', bookId), {
-            ...updatedFields,
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `books/${bookId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          books: prev.books.map((b) =>
-            b.id === bookId ? { ...b, ...updatedFields, updatedAt: nowIso } : b
-          ),
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        books: prev.books.map((b) =>
+          b.id === bookId ? { ...b, ...updatedFields, updatedAt: nowIso } : b
+        ),
+        transactions: [newTx, ...prev.transactions],
+      }));
       showFeedback('success', `Data katalog "${updatedFields.title}" berhasil diperbarui.`);
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, showFeedback]
+    [books, currentUser, showFeedback]
   );
 
   const archiveBook = useCallback(
@@ -1579,34 +1009,17 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.update(doc(db, 'books', bookId), {
-            status: 'archived',
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `books/${bookId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          books: prev.books.map((b) =>
-            b.id === bookId ? { ...b, status: 'archived', updatedAt: nowIso } : b
-          ),
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        books: prev.books.map((b) =>
+          b.id === bookId ? { ...b, status: 'archived', updatedAt: nowIso } : b
+        ),
+        transactions: [newTx, ...prev.transactions],
+      }));
       showFeedback('info', `Buku "${existing.title}" diarsipkan dari katalog OPAC.`);
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, showFeedback]
+    [books, currentUser, showFeedback]
   );
 
   const restoreBook = useCallback(
@@ -1636,34 +1049,17 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          const batch = writeBatch(db);
-          batch.update(doc(db, 'books', bookId), {
-            status: restoredStatus,
-            updatedAt: serverTimestamp(),
-          });
-          batch.set(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `books/${bookId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          books: prev.books.map((b) =>
-            b.id === bookId ? { ...b, status: restoredStatus, updatedAt: nowIso } : b
-          ),
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        books: prev.books.map((b) =>
+          b.id === bookId ? { ...b, status: restoredStatus, updatedAt: nowIso } : b
+        ),
+        transactions: [newTx, ...prev.transactions],
+      }));
       showFeedback('success', `Buku "${existing.title}" dipulihkan ke katalog OPAC.`);
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, showFeedback]
+    [books, currentUser, showFeedback]
   );
 
   const deleteBook = useCallback(
@@ -1699,27 +1095,15 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         createdAt: nowIso,
       };
 
-      if (isCloudMode && authUser) {
-        try {
-          await deleteDoc(doc(db, 'books', bookId));
-          await setDoc(doc(db, 'transactions', txId), {
-            ...newTx,
-            createdAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `books/${bookId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          books: prev.books.filter((b) => b.id !== bookId),
-          transactions: [newTx, ...prev.transactions],
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        books: prev.books.filter((b) => b.id !== bookId),
+        transactions: [newTx, ...prev.transactions],
+      }));
       showFeedback('info', `Koleksi "${existing.title}" telah dihapus permanen.`);
       return true;
     },
-    [authUser, books, currentUser, isCloudMode, loans, showFeedback]
+    [books, currentUser, loans, showFeedback]
   );
 
   const updateMemberAccount = useCallback(
@@ -1730,53 +1114,35 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       }
 
       const nowIso = new Date().toISOString();
-      if (isCloudMode && authUser) {
-        try {
-          await updateDoc(doc(db, 'users', uid), {
-            role,
-            status,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          users: prev.users.map((u) =>
-            u.uid === uid ? { ...u, role, status, updatedAt: nowIso } : u
-          ),
-        }));
-      }
-      showFeedback('success', 'Data peran dan status peminjam berhasil diperbarui.');
+      setLocalState((prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.uid === uid ? { ...u, role, status, updatedAt: nowIso } : u
+        ),
+      }));
+      showFeedback('success', 'Data peran dan status akun berhasil diperbarui.');
       return true;
     },
-    [authUser, currentUser, isCloudMode, showFeedback]
+    [currentUser, showFeedback]
   );
 
   const markNotificationRead = useCallback(
     async (notificationId: string) => {
       if (!currentUser) return;
       if (notificationId.startsWith('auto_')) {
-        setReadAutoNotifs((prev) => (prev.includes(notificationId) ? prev : [...prev, notificationId]));
+        setReadAutoNotifs((prev) =>
+          prev.includes(notificationId) ? prev : [...prev, notificationId]
+        );
         return;
       }
-      if (isCloudMode && authUser) {
-        try {
-          await updateDoc(doc(db, 'notifications', notificationId), { read: true });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `notifications/${notificationId}`);
-        }
-      } else {
-        setLocalState((prev) => ({
-          ...prev,
-          notifications: prev.notifications.map((n) =>
-            n.id === notificationId ? { ...n, read: true } : n
-          ),
-        }));
-      }
+      setLocalState((prev) => ({
+        ...prev,
+        notifications: prev.notifications.map((n) =>
+          n.id === notificationId ? { ...n, read: true } : n
+        ),
+      }));
     },
-    [authUser, currentUser, isCloudMode]
+    [currentUser]
   );
 
   const markAllNotificationsRead = useCallback(async () => {
@@ -1788,28 +1154,13 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       setReadAutoNotifs((prev) => Array.from(new Set([...prev, ...autoIds])));
     }
 
-    const persistedUnread = memberNotifications.filter((n) => !n.id.startsWith('auto_') && !n.read);
-    if (persistedUnread.length === 0) return;
-
-    if (isCloudMode && authUser) {
-      try {
-        const batch = writeBatch(db);
-        for (const n of persistedUnread) {
-          batch.update(doc(db, 'notifications', n.id), { read: true });
-        }
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, 'notifications');
-      }
-    } else {
-      setLocalState((prev) => ({
-        ...prev,
-        notifications: prev.notifications.map((n) =>
-          n.memberId === currentUser.uid ? { ...n, read: true } : n
-        ),
-      }));
-    }
-  }, [authUser, currentUser, isCloudMode, memberNotifications]);
+    setLocalState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.map((n) =>
+        n.memberId === currentUser.uid ? { ...n, read: true } : n
+      ),
+    }));
+  }, [currentUser, memberNotifications]);
 
   const resetLocalDemo = useCallback(() => {
     const fresh: LocalSnapshotState = {
@@ -1823,7 +1174,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     setLocalState(fresh);
     setLocalPasswords(loadLocalPasswords());
     setReadAutoNotifs([]);
-    showFeedback('info', 'Data perpustakaan lokal dikembalikan ke kondisi awal.');
+    showFeedback('info', 'Data perpustakaan dikembalikan ke kondisi awal.');
   }, [showFeedback]);
 
   const value: LibraryContextValue = {
@@ -1834,17 +1185,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     authModalOpen,
     openAuthModal,
     closeAuthModal,
-    authDiagnostic,
-    clearAuthDiagnostic,
-    authUser,
-    authReady,
-    isCloudMode,
     isAuthenticated,
-    isLoadingData,
+    isLoadingData: false,
     currentUser,
-    signInWithGoogle,
     signInWithCredentials,
     registerMemberAccount,
+    createAccountByAdmin,
     signOutUser,
     books,
     users,
@@ -1869,7 +1215,6 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     updateMemberAccount,
     markNotificationRead,
     markAllNotificationsRead,
-    seedCatalogToCloud,
     resetLocalDemo,
   };
 

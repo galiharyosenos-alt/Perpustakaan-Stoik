@@ -17,7 +17,7 @@ export type NotificationType =
   | 'reservation_ready'
   | 'return_validated';
 export type ThemeMode = 'light' | 'dark';
-export type WorkspaceTab = 'catalog' | 'member' | 'staff' | 'admin';
+export type WorkspaceTab = 'home' | 'catalog' | 'member' | 'staff' | 'admin';
 
 export type OpacSearchScope = 'all' | 'title' | 'author' | 'keywords' | 'identifier';
 export type OpacSortBy = 'relevance' | 'title_asc' | 'year_desc' | 'available_desc';

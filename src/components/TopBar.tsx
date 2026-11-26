@@ -5,6 +5,7 @@ import type { WorkspaceTab } from '../types/library';
 import { canAccessWorkspaceTab } from '../utils/libraryRules';
 
 const ALL_NAV_ITEMS: { id: WorkspaceTab; label: string }[] = [
+  { id: 'home', label: 'Beranda' },
   { id: 'catalog', label: 'OPAC Katalog' },
   { id: 'member', label: 'Ruang Member' },
   { id: 'staff', label: 'Meja Staff' },
@@ -38,10 +39,10 @@ export function TopBar() {
       <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
         {/* Zone 1: Single-line brand wordmark */}
         <a
-          href="#katalog"
+          href="#beranda"
           onClick={(e) => {
             e.preventDefault();
-            handleNavClick('catalog');
+            handleNavClick('home');
           }}
           className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 rounded-md px-1"
         >

@@ -59,21 +59,27 @@ test('deriveBookStatus syncs availability while preserving archived status', () 
   assert.equal(deriveBookStatus(3, 'archived'), 'archived');
 });
 
-test('canAccessWorkspaceTab enforces role-based access for guest, member, staff, and admin', () => {
-  assert.equal(canAccessWorkspaceTab(false, null, 'catalog'), true);
+test('canAccessWorkspaceTab enforces role-based access for unauthenticated, member, staff, and admin', () => {
+  assert.equal(canAccessWorkspaceTab(false, null, 'home'), false);
+  assert.equal(canAccessWorkspaceTab(false, null, 'catalog'), false);
   assert.equal(canAccessWorkspaceTab(false, null, 'member'), false);
   assert.equal(canAccessWorkspaceTab(false, null, 'staff'), false);
   assert.equal(canAccessWorkspaceTab(false, null, 'admin'), false);
 
+  assert.equal(canAccessWorkspaceTab(true, 'member', 'home'), true);
+  assert.equal(canAccessWorkspaceTab(true, 'member', 'catalog'), true);
   assert.equal(canAccessWorkspaceTab(true, 'member', 'member'), true);
   assert.equal(canAccessWorkspaceTab(true, 'member', 'staff'), false);
   assert.equal(canAccessWorkspaceTab(true, 'member', 'admin'), false);
 
+  assert.equal(canAccessWorkspaceTab(true, 'staff', 'home'), true);
   assert.equal(canAccessWorkspaceTab(true, 'staff', 'staff'), true);
   assert.equal(canAccessWorkspaceTab(true, 'staff', 'admin'), false);
 
+  assert.equal(canAccessWorkspaceTab(true, 'admin', 'home'), true);
   assert.equal(canAccessWorkspaceTab(true, 'admin', 'admin'), true);
   assert.equal(canAccessWorkspaceTab(true, 'admin', 'staff'), true);
+  assert.equal(canAccessWorkspaceTab(true, 'admin', 'member'), true);
 });
 
 test('searchOpacBooks searches by author, title, thematic keywords, and call number', () => {

@@ -4,6 +4,7 @@ import { useLibrary } from '../context/LibraryContext';
 import type { WorkspaceTab } from '../types/library';
 
 const TAB_BREADCRUMBS: Record<WorkspaceTab, string> = {
+  home: 'Beranda Personal',
   catalog: 'OPAC & Inventaris Digital',
   member: 'Ruang Member & Notifikasi',
   staff: 'Meja Staff · Validasi & Denda',
@@ -22,7 +23,6 @@ export function WorkspaceToolbar() {
     toggleTheme,
     activeTab,
     setActiveTab,
-    isCloudMode,
     isAuthenticated,
     currentUser,
     openAuthModal,
@@ -48,12 +48,12 @@ export function WorkspaceToolbar() {
               </span>
               <span aria-hidden="true" className="hidden sm:inline">·</span>
               <span className="whitespace-nowrap text-slate-500 dark:text-slate-400">
-                {isCloudMode ? 'Sinkronisasi Cloud Firestore' : 'Sesi Akun Lokal'}
+                Sesi Akun Terotorisasi
               </span>
             </>
           ) : (
             <span className="whitespace-nowrap text-slate-500 dark:text-slate-400">
-              Mode Pengunjung OPAC (Belum Masuk)
+              Belum Masuk Akun
             </span>
           )}
         </div>
@@ -103,17 +103,15 @@ export function WorkspaceToolbar() {
             )}
           </button>
 
-          {!isCloudMode && (
-            <button
-              type="button"
-              onClick={resetLocalDemo}
-              aria-label="Atur ulang data simulasi lokal"
-              title="Atur ulang data simulasi lokal"
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-            >
-              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={resetLocalDemo}
+            aria-label="Atur ulang data simulasi lokal"
+            title="Atur ulang data simulasi lokal"
+            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
         </div>
       </div>
 

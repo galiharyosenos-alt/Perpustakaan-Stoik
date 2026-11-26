@@ -35,7 +35,14 @@ export function AdminConsoleView() {
     restoreBook,
     deleteBook,
     updateMemberAccount,
+    createAccountByAdmin,
   } = useLibrary();
+
+  const [newAccName, setNewAccName] = useState('');
+  const [newAccEmail, setNewAccEmail] = useState('');
+  const [newAccPassword, setNewAccPassword] = useState('');
+  const [newAccRole, setNewAccRole] = useState<UserRole>('member');
+  const [newAccError, setNewAccError] = useState<string | null>(null);
 
   const [subTab, setSubTab] = useState<AdminSubTab>('catalog');
   const [catalogSearch, setCatalogSearch] = useState('');
@@ -101,6 +108,20 @@ export function AdminConsoleView() {
   const handleDeleteConfirmed = async (bookId: string) => {
     await deleteBook(bookId);
     setConfirmDeleteBookId(null);
+  };
+
+  const handleCreateAccount = (e: React.FormEvent) => {
+    e.preventDefault();
+    setNewAccError(null);
+    const res = createAccountByAdmin(newAccName, newAccEmail, newAccPassword, newAccRole);
+    if (!res.ok) {
+      setNewAccError(res.error || 'Gagal membuat akun baru.');
+      return;
+    }
+    setNewAccName('');
+    setNewAccEmail('');
+    setNewAccPassword('');
+    setNewAccRole('member');
   };
 
   const handleDownloadCsv = () => {
@@ -411,12 +432,103 @@ export function AdminConsoleView() {
         </section>
       )}
 
-      {/* Tab 2: Borrower / Member Data */}
+      {/* Tab 2: Borrower / Member Data & Account Management */}
       {subTab === 'borrowers' && (
         <section
           aria-label="Manajemen data peminjam"
-          className="bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
+          className="bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6"
         >
+          <div className="space-y-4 border-b border-slate-200 dark:border-slate-800 pb-5">
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Tambah Akun Peran Baru (Admin / Staff / Member)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Buat akun khusus sesuai peran sehingga pengguna dapat masuk lewat halaman login awal.
+              </p>
+            </div>
+
+            {newAccError && (
+              <div
+                role="alert"
+                className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-lg px-3 py-2"
+              >
+                {newAccError}
+              </div>
+            )}
+
+            <form onSubmit={handleCreateAccount} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+              <div>
+                <label htmlFor="admin-new-acc-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Nama Lengkap
+                </label>
+                <input
+                  id="admin-new-acc-name"
+                  type="text"
+                  required
+                  value={newAccName}
+                  onChange={(e) => setNewAccName(e.target.value)}
+                  placeholder="Contoh: Raka Pradipta"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="admin-new-acc-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Email Akun
+                </label>
+                <input
+                  id="admin-new-acc-email"
+                  type="email"
+                  required
+                  value={newAccEmail}
+                  onChange={(e) => setNewAccEmail(e.target.value)}
+                  placeholder="raka@stoik.id"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="admin-new-acc-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Kata Sandi (Min. 6)
+                </label>
+                <input
+                  id="admin-new-acc-password"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newAccPassword}
+                  onChange={(e) => setNewAccPassword(e.target.value)}
+                  placeholder="Minimal 6 karakter"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="admin-new-acc-role" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Peran Akses
+                </label>
+                <select
+                  id="admin-new-acc-role"
+                  value={newAccRole}
+                  onChange={(e) => setNewAccRole(e.target.value as UserRole)}
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="member">Member</option>
+                  <option value="staff">Staff</option>
+                  <option value="admin">Admin</option>
+                </select>
+              </div>
+
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white whitespace-nowrap"
+              >
+                Buat Akun Baru
+              </button>
+            </form>
+          </div>
+
           <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
             Data Peminjam & Otorisasi Akun
           </h2>

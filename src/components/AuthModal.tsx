@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ExternalLink, KeyRound, ShieldCheck, UserPlus, X } from 'lucide-react';
+import { KeyRound, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { useLibrary } from '../context/LibraryContext';
 import { DEDICATED_ACCOUNTS } from '../data/seedLibrary';
 
@@ -7,11 +7,8 @@ export function AuthModal() {
   const {
     authModalOpen,
     closeAuthModal,
-    authDiagnostic,
-    clearAuthDiagnostic,
     signInWithCredentials,
     registerMemberAccount,
-    signInWithGoogle,
   } = useLibrary();
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -19,7 +16,6 @@ export function AuthModal() {
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
-  const [googleBusy, setGoogleBusy] = useState(false);
 
   if (!authModalOpen) return null;
 
@@ -41,21 +37,12 @@ export function AuthModal() {
     }
   };
 
-  const handleGoogleClick = async () => {
-    setFormError(null);
-    setGoogleBusy(true);
-    await signInWithGoogle();
-    setGoogleBusy(false);
-  };
-
   const handleQuickAccount = (accEmail: string, accPass: string) => {
     setFormError(null);
     setEmail(accEmail);
     setPassword(accPass);
     signInWithCredentials(accEmail, accPass);
   };
-
-  const currentHref = typeof window !== 'undefined' ? window.location.href : '/';
 
   return (
     <div
@@ -71,16 +58,16 @@ export function AuthModal() {
               id="auth-modal-title"
               className="font-display text-lg font-bold text-slate-900 dark:text-slate-100"
             >
-              Portal Akun Perpustakaan Stoik
+              Ganti Akun Perpustakaan Stoik
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Hak akses halaman disesuaikan otomatis berdasarkan peran akun (Admin, Staff, atau Member).
+              Pilih atau masuk dengan akun Admin, Staff, maupun Member untuk beralih ke beranda sesuai peran.
             </p>
           </div>
           <button
             type="button"
             onClick={closeAuthModal}
-            aria-label="Tutup dialog masuk"
+            aria-label="Tutup dialog ganti akun"
             className="p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <X className="w-5 h-5" />
@@ -100,7 +87,6 @@ export function AuthModal() {
             onClick={() => {
               setMode('login');
               setFormError(null);
-              clearAuthDiagnostic();
             }}
             className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-colors ${
               mode === 'login'
@@ -118,7 +104,6 @@ export function AuthModal() {
             onClick={() => {
               setMode('register');
               setFormError(null);
-              clearAuthDiagnostic();
             }}
             className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-colors ${
               mode === 'register'
@@ -137,26 +122,6 @@ export function AuthModal() {
             className="p-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-800 dark:text-red-200"
           >
             {formError}
-          </div>
-        )}
-
-        {authDiagnostic && (
-          <div
-            role="alert"
-            className="p-3.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200 space-y-2"
-          >
-            <p className="leading-relaxed">{authDiagnostic.message}</p>
-            {authDiagnostic.canOpenNewTab && (
-              <a
-                href={currentHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 font-semibold underline hover:no-underline"
-              >
-                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                Buka Aplikasi di Tab Baru untuk Login Google
-              </a>
-            )}
           </div>
         )}
 
@@ -240,21 +205,6 @@ export function AuthModal() {
                   </div>
                 ))}
               </div>
-            </div>
-
-            {/* Google Cloud Sign-In */}
-            <div className="pt-4 border-t border-slate-200 dark:border-slate-700 space-y-2">
-              <button
-                type="button"
-                disabled={googleBusy}
-                onClick={handleGoogleClick}
-                className="w-full py-2.5 text-sm font-semibold rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
-              >
-                {googleBusy ? 'Menghubungkan ke Google...' : 'Masuk dengan Google (Cloud Firestore)'}
-              </button>
-              <p className="text-xs text-slate-500 dark:text-slate-400 text-center">
-                Akun Google terhubung langsung ke Cloud Firestore. Jika popup diblokir iframe, buka di tab baru atau gunakan akun khusus di atas.
-              </p>
             </div>
           </div>
         ) : (

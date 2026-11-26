@@ -45,8 +45,6 @@ export function CatalogView() {
     reserveBook,
     updateBook,
     isLoadingData,
-    isCloudMode,
-    seedCatalogToCloud,
   } = useLibrary();
 
   const initialParams = useMemo(() => readInitialUrlParams(), []);
@@ -416,24 +414,6 @@ export function CatalogView() {
               <div className="h-3 w-1/2 rounded bg-slate-200 dark:bg-slate-700" />
             </div>
           ))}
-        </div>
-      ) : books.length === 0 && isCloudMode ? (
-        <div className="bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-4">
-          <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-            Katalog Cloud Masih Kosong
-          </h2>
-          <p className="text-sm text-slate-600 dark:text-slate-300 max-w-md mx-auto">
-            Belum ada buku di basis data Firestore. Jika Anda masuk sebagai Admin, Anda dapat memuat katalog awal Perpustakaan Stoik.
-          </p>
-          {currentUser?.role === 'admin' && (
-            <button
-              type="button"
-              onClick={seedCatalogToCloud}
-              className="px-4 py-2 text-sm font-semibold rounded-lg bg-teal-700 hover:bg-teal-800 text-white"
-            >
-              Muat Katalog Awal ke Cloud
-            </button>
-          )}
         </div>
       ) : filteredBooks.length === 0 ? (
         <div className="bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-3">

@@ -127,13 +127,10 @@ export function canAccessWorkspaceTab(
   role: UserRole | null,
   tab: WorkspaceTab
 ): boolean {
-  if (tab === 'catalog') {
-    return true;
-  }
   if (!isAuthenticated || !role) {
     return false;
   }
-  if (tab === 'member') {
+  if (tab === 'home' || tab === 'catalog' || tab === 'member') {
     return role === 'member' || role === 'staff' || role === 'admin';
   }
   if (tab === 'staff') {
